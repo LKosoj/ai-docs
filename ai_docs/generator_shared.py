@@ -4,6 +4,7 @@ from typing import Dict, List, Set, Tuple, Union
 
 import tomli
 
+from .logging_utils import get_logger
 from .utils import read_text_file, sha256_text
 
 
@@ -15,6 +16,23 @@ SECTION_TITLES = {
     "conventions": "Соглашения",
     "glossary": "Глоссарий",
 }
+
+SECTION_TITLES_EN = {
+    "architecture": "Architecture",
+    "runtime": "Runtime & Setup",
+    "dependencies": "Dependencies",
+    "testing": "Testing",
+    "conventions": "Conventions",
+    "glossary": "Glossary",
+}
+
+
+def is_english(language: str) -> bool:
+    return language.strip().lower().startswith("en")
+
+
+def get_section_titles(language: str = "ru") -> Dict[str, str]:
+    return SECTION_TITLES_EN if is_english(language) else SECTION_TITLES
 
 DOMAIN_TITLES = {
     "kubernetes": "Kubernetes",
@@ -103,8 +121,13 @@ def nav_item_label_path(item: NavItem, strip_prefix: str = "") -> str:
 def collect_dependencies(files: Dict[str, Dict]) -> List[str]:
     deps: List[str] = []
     for path, meta in files.items():
+        content = meta.get("content", "")
         if path.endswith("pyproject.toml"):
-            data = tomli.loads(meta["content"])
+            try:
+                data = tomli.loads(content)
+            except (tomli.TOMLDecodeError, ValueError) as exc:
+                get_logger().warning("Skipping malformed pyproject.toml (%s): %s", path, exc)
+                continue
             project_deps = data.get("project", {}).get("dependencies", [])
             if isinstance(project_deps, list):
                 deps.extend(str(dep) for dep in project_deps)
@@ -117,13 +140,21 @@ def collect_dependencies(files: Dict[str, Dict]) -> List[str]:
             if isinstance(deps_map, dict):
                 deps.extend([f"{k} {v}" for k, v in deps_map.items()])
         if path.endswith("requirements.txt"):
-            lines = [line.strip() for line in meta["content"].splitlines() if line.strip() and not line.strip().startswith("#")]
+            lines = [line.strip() for line in content.splitlines() if line.strip() and not line.strip().startswith("#")]
             deps.extend(lines)
         if path.endswith("package.json"):
-            data = json.loads(meta["content"])
+            try:
+                data = json.loads(content)
+            except (json.JSONDecodeError, ValueError) as exc:
+                get_logger().warning("Skipping malformed package.json (%s): %s", path, exc)
+                continue
+            if not isinstance(data, dict):
+                continue
             for section in ("dependencies", "devDependencies"):
-                for k, v in data.get(section, {}).items():
-                    deps.append(f"{k} {v}")
+                section_map = data.get(section, {})
+                if isinstance(section_map, dict):
+                    for k, v in section_map.items():
+                        deps.append(f"{k} {v}")
     return sorted(set(deps))
 
 
@@ -131,8 +162,13 @@ def collect_test_info(files: Dict[str, Dict]) -> Tuple[List[str], List[str]]:
     test_paths = sorted([path for path in files if is_test_path(path)])
     commands: List[str] = []
     for path, meta in files.items():
+        content = meta.get("content", "")
         if path.endswith("pyproject.toml"):
-            data = tomli.loads(meta["content"])
+            try:
+                data = tomli.loads(content)
+            except (tomli.TOMLDecodeError, ValueError) as exc:
+                get_logger().warning("Skipping malformed pyproject.toml (%s): %s", path, exc)
+                continue
             scripts = data.get("tool", {}).get("poetry", {}).get("scripts", {})
             if scripts:
                 commands.append("poetry run pytest")
@@ -150,19 +186,34 @@ def collect_test_info(files: Dict[str, Dict]) -> Tuple[List[str], List[str]]:
         if path.endswith("tox.ini"):
             commands.append("tox")
         if path.endswith("package.json"):
-            data = json.loads(meta.get("content", ""))
+            try:
+                data = json.loads(content)
+            except (json.JSONDecodeError, ValueError) as exc:
+                get_logger().warning("Skipping malformed package.json (%s): %s", path, exc)
+                continue
+            if not isinstance(data, dict):
+                continue
             scripts = data.get("scripts", {})
-            if "test" in scripts:
+            if isinstance(scripts, dict) and "test" in scripts:
                 commands.append("npm test")
 
     return test_paths, sorted(set(commands))
 
 
-def render_testing_section(test_paths: List[str], commands: List[str]) -> str:
+def render_testing_section(test_paths: List[str], commands: List[str], language: str = "ru") -> str:
+    en = is_english(language)
     if not test_paths:
-        return "Тесты не обнаружены."
+        return "No tests detected." if en else "Тесты не обнаружены."
     tests_md = "\n".join(f"- `{p}`" for p in test_paths)
-    commands_md = "\n".join(f"- `{c}`" for c in commands) if commands else "- (команда запуска не определена)"
+    empty_cmd = "- (run command not detected)" if en else "- (команда запуска не определена)"
+    commands_md = "\n".join(f"- `{c}`" for c in commands) if commands else empty_cmd
+    if en:
+        return (
+            "## Detected Tests\n\n"
+            f"{tests_md}\n\n"
+            "## How to Run\n\n"
+            f"{commands_md}\n"
+        )
     return (
         "## Найденные тесты\n\n"
         f"{tests_md}\n\n"
@@ -171,11 +222,13 @@ def render_testing_section(test_paths: List[str], commands: List[str]) -> str:
     )
 
 
-def render_project_configs_index(config_nav_paths: List[NavItem]) -> str:
+def render_project_configs_index(config_nav_paths: List[NavItem], language: str = "ru") -> str:
+    en = is_english(language)
     if not config_nav_paths:
-        return "Конфигурационные файлы не обнаружены."
+        return "No configuration files detected." if en else "Конфигурационные файлы не обнаружены."
     toc_lines = "\n".join(_format_config_toc_line(item) for item in _sort_nav_items(config_nav_paths))
-    return f"## Файлы конфигурации\n\n{toc_lines}\n"
+    heading = "## Configuration Files" if en else "## Файлы конфигурации"
+    return f"{heading}\n\n{toc_lines}\n"
 
 
 def _format_config_toc_line(item: NavItem) -> str:
@@ -232,6 +285,7 @@ def build_docs_index(
     docs_files: Dict[str, str],
     file_map: Dict[str, Dict],
     section_titles: Dict[str, str],
+    language: str = "ru",
 ) -> Dict[str, object]:
     existing_files: Set[str] = set()
     if docs_dir.exists():
@@ -246,7 +300,8 @@ def build_docs_index(
         if path in docs_files or path in existing_files:
             sections.append({"id": key, "title": title, "path": path})
     if "configs/index.md" in docs_files or "configs/index.md" in existing_files:
-        sections.append({"id": "configs", "title": "Конфигурация проекта", "path": "configs/index.md"})
+        configs_title = "Project Configuration" if is_english(language) else "Конфигурация проекта"
+        sections.append({"id": "configs", "title": configs_title, "path": "configs/index.md"})
 
     modules = []
     for path, meta in file_map.items():

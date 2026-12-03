@@ -8,26 +8,37 @@ the full snapshot with regeneration limited to changed paths.
 from __future__ import annotations
 
 import argparse
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Optional, Set, Tuple
 
 from .cli_common import (
     build_generation_config,
-    close_llm,
     create_llm,
     resolve_local_site,
     resolve_output,
     resolve_threads,
+    run_generate_docs,
 )
 from .generator import generate_docs
 from .scanner import build_scan_scope, scan_source
 from .utils import is_url
 
 
+def _is_git_repository(root: Path) -> bool:
+    if not root.exists():
+        return False
+    result = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.returncode == 0 and result.stdout.strip().lower() == "true"
+
+
 def _changed_file_masks(root: Path, base: str) -> Tuple[Set[str], Set[str]]:
-    cmd = ["git", "-C", str(root), "diff", "--name-status", "-z", f"{base}...HEAD"]
+    cmd = ["git", "-C", str(root), "diff", "--relative", "--name-status", "-z", f"{base}...HEAD"]
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if result.returncode != 0:
         raise RuntimeError(
@@ -67,7 +78,7 @@ def run_prdiff(args: argparse.Namespace) -> int:
         return 2
 
     root = Path(args.source).expanduser().resolve()
-    if not (root / ".git").exists():
+    if not _is_git_repository(root):
         print(f"[ai-docs pr-diff] not a git repository: {root}")
         return 2
 
@@ -114,25 +125,21 @@ def run_prdiff(args: argparse.Namespace) -> int:
     output_root = resolve_output(args.source, args.output, scan_result.repo_name)
     output_root.mkdir(parents=True, exist_ok=True)
     llm = create_llm(threads)
-    try:
-        generate_docs(
-            files=scan_result.files,
-            output_root=output_root,
-            cache_dir=output_root / args.cache_dir,
-            llm=llm,
-            language=args.language,
-            write_readme_flag=args.readme,
-            write_mkdocs=args.mkdocs,
-            use_cache=not args.no_cache,
-            threads=threads,
-            local_site=local_site,
-            force=False,
-            changed_paths=changed,
-            deleted_paths=deleted,
-            generation_config=generation_config,
-        )
-    finally:
-        close_llm(llm)
-        if is_url(args.source):
-            shutil.rmtree(scan_result.root, ignore_errors=True)
+    run_generate_docs(
+        generate_fn=generate_docs,
+        files=scan_result.files,
+        output_root=output_root,
+        cache_dir=output_root / args.cache_dir,
+        llm=llm,
+        language=args.language,
+        write_readme_flag=args.readme or not args.mkdocs,
+        write_mkdocs=args.mkdocs or not args.readme,
+        use_cache=not args.no_cache,
+        threads=threads,
+        local_site=local_site,
+        force=False,
+        changed_paths=changed,
+        deleted_paths=deleted,
+        generation_config=generation_config,
+    )
     return 0

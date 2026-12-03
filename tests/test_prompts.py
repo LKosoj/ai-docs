@@ -36,6 +36,41 @@ class PromptStoreTests(unittest.TestCase):
         self.assertIn("Custom module prompt body.", bundle)
         self.assertIn("<module_summary>", bundle)
 
+    def test_english_prompts_preserve_tags_and_format(self):
+        store = PromptStore()
+        self.assertIn("You are a technical documentation expert", store.summary(language="en"))
+        self.assertIn("Combine the parts below", store.summary_combine(language="en"))
+
+        mod_bundle = store.module_summary_bundle(language="en")
+        self.assertIn("<overview_summary>", mod_bundle)
+        self.assertIn("<module_summary>", mod_bundle)
+        self.assertIn("Doxygen", mod_bundle)
+        self.assertIn("Key data structures", mod_bundle)
+
+        mod_combine = store.module_summary_bundle_combine(language="en")
+        self.assertIn("<overview_summary>", mod_combine)
+        self.assertIn("<module_summary>", mod_combine)
+        self.assertIn("Combine the parts below", mod_combine)
+
+        self.assertIn("Reformat the text into strict Doxygen style", store.module_summary_reformat(language="en"))
+
+        cfg_bundle = store.config_summary_bundle(language="en")
+        self.assertIn("<overview_summary>", cfg_bundle)
+        self.assertIn("<config_summary>", cfg_bundle)
+        self.assertIn("Sections and keys", cfg_bundle)
+
+        cfg_combine = store.config_summary_bundle_combine(language="en")
+        self.assertIn("<overview_summary>", cfg_combine)
+        self.assertIn("<config_summary>", cfg_combine)
+        self.assertIn("Combine the parts below", cfg_combine)
+
+        self.assertIn("Reformat the text into the uniform config style", store.config_summary_reformat(language="en"))
+
+    def test_override_takes_precedence_over_english_default(self):
+        store = PromptStore({"summary": "Custom override prompt."})
+        self.assertEqual(store.summary(language="en"), "Custom override prompt.")
+        self.assertEqual(store.get("summary", language="en"), "Custom override prompt.")
+
 
 class LoadPromptOverridesTests(unittest.TestCase):
     def test_reads_prompts_section(self):

@@ -4,9 +4,10 @@ import time
 import unittest
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from ai_docs.cli_watch import _Debouncer, should_watch_path
+from ai_docs.cli_watch import _Debouncer, _should_trigger_event, should_watch_path
 
 
 class WatchDebouncerTests(unittest.TestCase):
@@ -172,6 +173,49 @@ class WatchEventFilterTests(unittest.TestCase):
                     ".ai_docs_cache",
                 )
             )
+
+    def test_prunable_directories_do_not_trigger_watch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ignored = [
+                root / "node_modules" / "pkg" / "index.js",
+                root / "build" / "bundle.js",
+                root / "dist" / "app.whl",
+                root / "src" / "__pycache__" / "app.cpython-312.pyc",
+                root / "venv" / "lib" / "site.py",
+            ]
+            for path in ignored:
+                with self.subTest(path=path):
+                    self.assertFalse(should_watch_path(path, root, root, ".ai_docs_cache"))
+
+    def test_gitignore_and_build_ignore_are_respected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / ".gitignore").write_text("*.log\ngenerated/\n", encoding="utf-8")
+            (root / ".build_ignore").write_text("scratch.py\n", encoding="utf-8")
+
+            self.assertFalse(should_watch_path(root / "app.log", root, root, ".ai_docs_cache"))
+            self.assertFalse(should_watch_path(root / "generated" / "doc.py", root, root, ".ai_docs_cache"))
+            self.assertFalse(should_watch_path(root / "scratch.py", root, root, ".ai_docs_cache"))
+            self.assertTrue(should_watch_path(root / "src" / "app.py", root, root, ".ai_docs_cache"))
+
+    def test_event_checks_dest_path_for_atomic_rename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+
+            rename_event = SimpleNamespace(
+                is_directory=False,
+                src_path=str(root / ".git" / "tmp_file"),
+                dest_path=str(root / "src" / "app.py"),
+            )
+            self.assertTrue(_should_trigger_event(rename_event, root, root, ".ai_docs_cache"))
+
+            ignored_event = SimpleNamespace(
+                is_directory=False,
+                src_path=str(root / ".git" / "tmp_file"),
+                dest_path=str(root / ".git" / "index"),
+            )
+            self.assertFalse(_should_trigger_event(ignored_event, root, root, ".ai_docs_cache"))
 
 
 if __name__ == "__main__":

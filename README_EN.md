@@ -115,7 +115,7 @@ $env:AI_DOCS_INSECURE_SSL="false"
 Examples:
 ```bash
 ai-docs gen --source . --mkdocs
-ai-docs lint --source .
+ai-docs lint --source . --output ./docs-out
 ai-docs watch --source . --mkdocs --debounce 3.0
 ai-docs pr-diff --source . --base main
 ```
@@ -245,7 +245,7 @@ prompts:
 
 ## CLI parameters
 - `--source <path|url>` — source
-- `--output <path>` — output directory (default: source for local paths, `./output/<repo>` for URL)
+- `--output <path>` — output directory (default: source for local paths, `./output/<repo>` for URL; supported by `gen`, `lint`, `watch`, `pr-diff`)
 
 ## Testing
 Tests are in `tests/`:
@@ -291,7 +291,7 @@ If there are more than 100 configs, `configs/index.md` is paginated into pages o
 
 Configuration errors, corrupt cache files, and LLM summarization failures make the command exit with a non-zero code. When summarization fails, final artifacts are not overwritten as a successful result.
 
-`pr-diff` performs a full scan of the current tree, but re-summarizes only files from `git diff --name-status <base>...HEAD`; unchanged files are not treated as deleted because of a partial diff.
+`pr-diff` performs a full scan of the current tree, but re-summarizes only files from `git diff --name-status <base>...HEAD`; unchanged files are not treated as deleted because of a partial diff. By default (when neither `--readme` nor `--mkdocs` is specified), `pr-diff` updates both artifacts — matching `gen` and `watch`.
 
 ## Python API
 

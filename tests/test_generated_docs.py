@@ -5,11 +5,13 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from ai_docs.generator_output import write_docs
-from ai_docs.generator_sections import build_sections, generate_section
+from ai_docs.generator_sections import SectionsResult, build_sections, generate_section
 from ai_docs.generator_shared import (
     SECTION_TITLES,
+    SECTION_TITLES_EN,
     config_doc_path,
     module_doc_path,
 )
@@ -253,7 +255,7 @@ class GeneratedDocsTests(unittest.TestCase):
                 }
             }
 
-            write_docs(output_root, docs_dir, docs_files, file_map, {module_path: ""}, {}, has_changes=True)
+            write_docs(docs_dir, docs_files, file_map)
 
             index = json.loads((docs_dir / "_index.json").read_text(encoding="utf-8"))
             self.assertEqual(index["modules"][0]["path"], module_path)
@@ -281,7 +283,7 @@ class GeneratedDocsTests(unittest.TestCase):
                 }
             }
 
-            write_docs(output_root, docs_dir, docs_files, file_map, {module_path: ""}, {}, has_changes=True)
+            write_docs(docs_dir, docs_files, file_map)
 
             index = json.loads((docs_dir / "_index.json").read_text(encoding="utf-8"))
             self.assertFalse(stale_path.exists())
@@ -477,7 +479,7 @@ class GeneratedDocsTests(unittest.TestCase):
                 "configs/index.md": "# Configs\n",
             }
 
-            write_docs(output_root, docs_dir, docs_files, {}, {}, {}, has_changes=True)
+            write_docs(docs_dir, docs_files, {})
 
             index = json.loads((docs_dir / "_index.json").read_text(encoding="utf-8"))
             self.assertFalse(stale_module.exists())
@@ -502,7 +504,7 @@ class GeneratedDocsTests(unittest.TestCase):
                 "configs/index.md": "# Configs\n",
             }
 
-            write_docs(output_root, docs_dir, docs_files, {}, {}, {}, has_changes=False)
+            write_docs(docs_dir, docs_files, {})
 
             index = json.loads((docs_dir / "_index.json").read_text(encoding="utf-8"))
             self.assertFalse((docs_dir / stale_module_path).exists())
@@ -525,7 +527,7 @@ class GeneratedDocsTests(unittest.TestCase):
                 "overview.md": "# Overview\n",
             }
 
-            write_docs(output_root, docs_dir, docs_files, {}, {}, {}, has_changes=False)
+            write_docs(docs_dir, docs_files, {})
 
             index = json.loads((docs_dir / "_index.json").read_text(encoding="utf-8"))
             self.assertFalse((docs_dir / "modules" / "index.md").exists())
@@ -536,19 +538,194 @@ class GeneratedDocsTests(unittest.TestCase):
 
     def test_architecture_mermaid_with_parentheses_is_rejected(self):
         class BadMermaidLLM:
+            def __init__(self):
+                self.calls = 0
+
             async def chat(self, messages, cache=None):
+                self.calls += 1
                 return "```mermaid\ngraph TD\nA(Component) --> B\n```"
 
+        llm = BadMermaidLLM()
         with self.assertRaises(RuntimeError):
             asyncio.run(
                 generate_section(
-                    BadMermaidLLM(),
+                    llm,
                     {},
                     "Архитектура",
                     "context",
                     "ru",
+                    section_key="architecture",
                 )
             )
+        self.assertEqual(llm.calls, 2)
+
+    def test_architecture_mermaid_retries_once_and_succeeds(self):
+        class RetryingMermaidLLM:
+            def __init__(self):
+                self.calls = 0
+
+            async def chat(self, messages, cache=None):
+                self.calls += 1
+                if self.calls == 1:
+                    return "```mermaid\ngraph TD\nA(Component) --> B\n```"
+                return "```mermaid\ngraph TD\nA[Component] --> B\n```"
+
+        llm = RetryingMermaidLLM()
+        result = asyncio.run(
+            generate_section(
+                llm,
+                {},
+                "Architecture",
+                "context",
+                "en",
+                section_key="architecture",
+            )
+        )
+        self.assertEqual(llm.calls, 2)
+        self.assertIn("A[Component] --> B", result)
+
+    def test_build_sections_deduplicates_all_summaries_compression(self):
+        class TrackingLLM:
+            model = "gpt-4o-mini"
+
+            def __init__(self):
+                self.compress_calls = 0
+
+            async def chat(self, messages, cache=None):
+                system_prompt = messages[0]["content"]
+                if "Сожми следующий контекст" in system_prompt or "Compress the following context" in system_prompt:
+                    self.compress_calls += 1
+                    return "compressed summary"
+                return "generated content"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docs_dir = root / ".ai-docs"
+            summary = self._write_summary(root, "summaries/src/app.py.md", "Very long file summary.")
+            file_map = {
+                "src/app.py": {
+                    "type": "code",
+                    "domains": [],
+                    "summary_path": str(summary),
+                }
+            }
+            llm = TrackingLLM()
+            with patch(
+                "ai_docs.generator_sections.count_tokens",
+                side_effect=lambda text, model: 5000 if "Very long" in text else 10,
+            ), patch(
+                "ai_docs.generator_sections.chunk_text",
+                side_effect=lambda text, model, max_tokens: [text],
+            ):
+                result = asyncio.run(
+                    build_sections(
+                        file_map,
+                        {},
+                        {},
+                        {},
+                        docs_dir,
+                        llm,
+                        {},
+                        "ru",
+                        threads=2,
+                        input_budget=100,
+                        force_sections={"all"},
+                    )
+                )
+
+            self.assertIsInstance(result, SectionsResult)
+            self.assertEqual(llm.compress_calls, 1)
+
+    def test_full_english_generation_and_mkdocs_nav(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docs_dir = root / ".ai-docs"
+            file_summary = self._write_summary(root, "summaries/src/app.py.md", "App summary.")
+            module_summary = self._write_summary(root, "modules/src/app.py.md", "Module summary.")
+            config_summary = self._write_summary(root, "configs/app.yml.md", "Config summary.")
+            file_map = {
+                "src/app.py": {
+                    "type": "code",
+                    "domains": [],
+                    "summary_path": str(file_summary),
+                    "module_summary_path": str(module_summary),
+                },
+                "app.yml": {
+                    "type": "config",
+                    "domains": [],
+                    "config_summary_path": str(config_summary),
+                },
+                "tests/test_app.py": {
+                    "type": "code",
+                    "domains": [],
+                    "content": "def test_app(): pass\n",
+                },
+                "pyproject.toml": {
+                    "type": "config",
+                    "domains": [],
+                    "content": '[project]\ndependencies = ["httpx"]\n',
+                },
+            }
+
+            result = asyncio.run(
+                build_sections(
+                    file_map,
+                    {},
+                    {},
+                    {},
+                    docs_dir,
+                    FakeLLM(),
+                    {},
+                    "en",
+                    threads=1,
+                    input_budget=2000,
+                    force_sections={"all"},
+                    source_url="https://example.com/blob/main/",
+                )
+            )
+
+            self.assertIsInstance(result, SectionsResult)
+            docs_files = result.docs_files
+            self.assertTrue(docs_files["overview.md"].startswith("# Project Overview\n"))
+            self.assertTrue(docs_files["index.md"].startswith("# Project Documentation\n"))
+            self.assertIn("# Testing", docs_files["testing.md"])
+            self.assertIn("## Detected Tests", docs_files["testing.md"])
+            self.assertIn("## Detected Dependencies", docs_files["dependencies.md"])
+            self.assertIn("- httpx", docs_files["dependencies.md"])
+            self.assertIn("# Modules", docs_files["modules/index.md"])
+            self.assertIn("## Modules List", docs_files["modules/index.md"])
+            self.assertIn("# Project Configuration", docs_files["configs/index.md"])
+            self.assertIn("## Configuration Files", docs_files["configs/index.md"])
+            self.assertIn("# Changes since last generation", docs_files["changes.md"])
+            self.assertIn("No changes.", docs_files["changes.md"])
+
+            module_page = docs_files[module_doc_path("src/app.py")]
+            self.assertIn("*Source:* [`src/app.py`](https://example.com/blob/main/src/app.py)", module_page)
+
+            mkdocs_yaml = build_mkdocs_yaml(
+                site_name="demo",
+                sections=SECTION_TITLES_EN,
+                configs={"docker": "docker.md"},
+                has_modules=True,
+                module_nav_paths=result.module_nav_paths,
+                project_config_nav_paths=result.config_nav_paths,
+                language="en",
+            )
+            for label in (
+                "Home: index.md",
+                "Project Overview: overview.md",
+                "Architecture: architecture.md",
+                "Runtime: runtime.md",
+                "Dependencies: dependencies.md",
+                "Testing: testing.md",
+                "Conventions: conventions.md",
+                "Glossary: glossary.md",
+                "Configs:",
+                "Project Configuration:",
+                "Modules:",
+                "Changes: changes.md",
+            ):
+                self.assertIn(label, mkdocs_yaml)
 
 
 if __name__ == "__main__":

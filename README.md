@@ -115,7 +115,7 @@ $env:AI_DOCS_INSECURE_SSL="false"
 Примеры:
 ```bash
 ai-docs gen --source . --mkdocs
-ai-docs lint --source .
+ai-docs lint --source . --output ./docs-out
 ai-docs watch --source . --mkdocs --debounce 3.0
 ai-docs pr-diff --source . --base main
 ```
@@ -125,11 +125,6 @@ ai-docs pr-diff --source . --base main
 ## Примеры использования
 
 Локальная папка:
-```bash
-python -m ai_docs /path/to/project
-```
-
-или явно:
 ```bash
 python -m ai_docs --source /path/to/project
 ```
@@ -250,7 +245,7 @@ prompts:
 
 ## CLI‑параметры
 - `--source <path|url>` — источник
-- `--output <path>` — выходная директория (по умолчанию: source для локальных путей, `./output/<repo>` для URL)
+- `--output <path>` — выходная директория (по умолчанию: source для локальных путей, `./output/<repo>` для URL; поддерживается в `gen`, `lint`, `watch`, `pr-diff`)
 
 ## Тестирование
 Тесты находятся в каталоге `tests/`:
@@ -296,7 +291,7 @@ python -m pytest
 
 Ошибки конфигурации, повреждённого кэша и LLM‑суммаризации завершают команду ненулевым кодом. При ошибках суммаризации финальные артефакты не перезаписываются как успешный результат.
 
-`pr-diff` выполняет полный scan текущего дерева, но повторно суммаризирует только файлы из `git diff --name-status <base>...HEAD`; неизменённые файлы не считаются удалёнными из-за частичного diff.
+`pr-diff` выполняет полный scan текущего дерева, но повторно суммаризирует только файлы из `git diff --name-status <base>...HEAD`; неизменённые файлы не считаются удалёнными из-за частичного diff. По умолчанию (если не указаны ни `--readme`, ни `--mkdocs`) `pr-diff` обновляет оба артефакта — как `gen` и `watch`.
 
 ## Python API
 

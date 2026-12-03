@@ -22,6 +22,21 @@ from .llm import LLMProtocol
 from .prompts import PromptStore
 
 
+MANIFEST_FILENAMES = {
+    "pyproject.toml",
+    "requirements.txt",
+    "package.json",
+    "setup.cfg",
+    "tox.ini",
+}
+
+
+def _release_non_manifest_content(file_map: Dict[str, Dict]) -> None:
+    for path, meta in file_map.items():
+        if not any(path.endswith(name) for name in MANIFEST_FILENAMES):
+            meta.pop("content", None)
+
+
 class GenerationError(RuntimeError):
     def __init__(self, errors: List[str]):
         self.errors = list(errors)
@@ -87,6 +102,17 @@ async def generate_docs_async(
         print(f"[ai-docs] regen sections: {', '.join(sorted(config.force_sections))}")
 
     cache, llm_cache, index_data, prev_files = init_cache(cache_dir, use_cache)
+    normalized_language = (language or "ru").strip().lower() or "ru"
+    prev_language_raw = index_data.get("language")
+    prev_language = (
+        prev_language_raw.strip().lower()
+        if isinstance(prev_language_raw, str) and prev_language_raw.strip()
+        else "ru"
+    )
+    language_changed = bool(prev_files) and prev_language != normalized_language
+    if language_changed:
+        print(f"[ai-docs] language changed ({prev_language} -> {normalized_language}): invalidating cached summaries and sections")
+        config.force_sections.add("all")
     errors: List[str] = []
 
     file_map = build_file_map(files)
@@ -94,7 +120,7 @@ async def generate_docs_async(
     mask_enabled = changed_paths is not None or deleted_paths is not None
     changed_mask = set(changed_paths or set())
     deleted_mask = set(deleted_paths or set())
-    if mask_enabled:
+    if mask_enabled and not language_changed:
         added = {path: meta for path, meta in added_all.items() if path in changed_mask}
         modified = {path: meta for path, meta in modified_all.items() if path in changed_mask}
         deleted = {path: meta for path, meta in deleted_all.items() if path in deleted_mask}
@@ -110,7 +136,11 @@ async def generate_docs_async(
     summaries_dir, module_summaries_dir, config_summaries_dir = ensure_summary_dirs(cache_dir)
 
     def save_cb() -> None:
-        snapshot_files = build_masked_snapshot(file_map, prev_files, changed_paths, deleted_paths)
+        snapshot_files = (
+            None
+            if language_changed
+            else build_masked_snapshot(file_map, prev_files, changed_paths, deleted_paths)
+        )
         save_cache_snapshot(cache, file_map, index_data, llm_cache, use_cache, snapshot_files=snapshot_files)
 
     to_summarize = list({**added, **modified}.items())
@@ -128,12 +158,13 @@ async def generate_docs_async(
         errors,
         label="summarize progress",
         prompt_store=config.prompt_store,
+        language=language,
     )
     _raise_if_summarization_failed(errors)
     if to_summarize:
         save_cb()
 
-    missing_entries = carry_unchanged_summaries(unchanged, prev_files)
+    missing_entries = list(unchanged.items()) if language_changed else carry_unchanged_summaries(unchanged, prev_files)
     if missing_entries:
         print(f"[ai-docs] summarize: {len(missing_entries)} missing summaries")
     await summarize_entries(
@@ -148,10 +179,13 @@ async def generate_docs_async(
         errors,
         label="summarize missing progress",
         prompt_store=config.prompt_store,
+        language=language,
     )
     _raise_if_summarization_failed(errors)
     if missing_entries:
         save_cb()
+
+    _release_non_manifest_content(file_map)
 
     cleanup_orphan_summaries(file_map, summaries_dir, module_summaries_dir, config_summaries_dir)
     if deleted:
@@ -191,23 +225,35 @@ async def generate_docs_async(
     except Exception as exc:
         raise GenerationError([f"sections: {exc}"]) from exc
 
-    has_changes = bool(added or modified or deleted)
-    write_docs(output_root, docs_dir, docs_files, file_map, module_pages, config_pages, has_changes)
+    write_docs(docs_dir, docs_files, file_map, language=language)
 
     if write_readme_flag:
         print("[ai-docs] write README")
-        readme = await generate_readme(llm, llm_cache, output_root.name, overview_context, language)
-        write_readme(output_root, readme, force)
+        try:
+            readme = await generate_readme(llm, llm_cache, output_root.name, overview_context, language)
+            write_readme(output_root, readme, force)
+        except GenerationError:
+            raise
+        except Exception as exc:
+            raise GenerationError([f"readme: {exc}"]) from exc
 
-    build_mkdocs(
-        output_root,
-        module_nav_paths,
-        config_nav_paths,
-        configs_written,
-        write_mkdocs,
-        local_site,
-    )
+    try:
+        await asyncio.to_thread(
+            build_mkdocs,
+            output_root,
+            module_nav_paths,
+            config_nav_paths,
+            configs_written,
+            write_mkdocs,
+            local_site,
+            language,
+        )
+    except GenerationError:
+        raise
+    except Exception as exc:
+        raise GenerationError([f"mkdocs: {exc}"]) from exc
 
+    index_data["language"] = normalized_language
     index_data["sections"] = {"regenerated": regenerated_sections}
     save_cb()
 

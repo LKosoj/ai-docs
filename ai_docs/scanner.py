@@ -116,6 +116,10 @@ def _should_include(
     return _matches_any_spec(rel_path, include_spec)
 
 
+def _has_negation_patterns(spec: Optional[pathspec.PathSpec]) -> bool:
+    return bool(spec and any(getattr(p, "include", None) is False for p in spec.patterns))
+
+
 def _should_prune_dir(
     rel_dir: str,
     exclude_spec: Optional[pathspec.PathSpec],
@@ -126,10 +130,11 @@ def _should_prune_dir(
         return True
     if any(rel_dir == path or rel_dir.endswith(f"/{path}") for path in PRUNABLE_DIR_PATHS):
         return True
-    if _matches_any_spec(rel_dir, exclude_spec):
+    rel_dir_slash = rel_dir if rel_dir.endswith("/") else f"{rel_dir}/"
+    if exclude_spec and not _has_negation_patterns(exclude_spec) and exclude_spec.match_file(rel_dir_slash):
         return True
     for spec in ignore_specs:
-        if spec.match_file(rel_dir):
+        if not _has_negation_patterns(spec) and spec.match_file(rel_dir_slash):
             return True
     return False
 
@@ -183,9 +188,10 @@ def _scan_directory(
     exclude_spec: Optional[pathspec.PathSpec],
     max_size: int,
     workers: int,
+    ignore_specs: Optional[Sequence[pathspec.PathSpec]] = None,
 ) -> List[Dict]:
     files: List[Dict] = []
-    ignore_specs = _load_ignore_specs(root)
+    effective_ignore_specs = _load_ignore_specs(root) if ignore_specs is None else ignore_specs
     tasks: List[Tuple[str, str, int]] = []
 
     for dirpath, dirnames, filenames in os.walk(root):
@@ -196,13 +202,13 @@ def _scan_directory(
             if not _should_prune_dir(
                 to_posix((current_dir / dirname).relative_to(root)),
                 exclude_spec,
-                ignore_specs,
+                effective_ignore_specs,
             )
         ]
         for filename in filenames:
             abs_path = current_dir / filename
             rel_path_str = to_posix(abs_path.relative_to(root))
-            if not _should_include(rel_path_str, include_spec, exclude_spec, ignore_specs):
+            if not _should_include(rel_path_str, include_spec, exclude_spec, effective_ignore_specs):
                 continue
             tasks.append((str(abs_path), rel_path_str, max_size))
 
@@ -250,7 +256,7 @@ def _clone_repo(repo_url: str) -> Tuple[Path, str]:
     except Exception as exc:
         shutil.rmtree(tmpdir, ignore_errors=True)
         raise RuntimeError(f"Failed to clone repo: {exc}")
-    repo_name = repo_url.rstrip("/").split("/")[-1].replace(".git", "")
+    repo_name = repo_url.rstrip("/").split("/")[-1].removesuffix(".git")
     return tmpdir, repo_name
 
 
@@ -264,12 +270,15 @@ def scan_source(
     if is_url(source):
         root, repo_name = _clone_repo(source)
         try:
-            extension_config = _load_extension_config(root)
-            effective_include = include or _build_default_include_patterns(extension_config)
-            effective_exclude = _build_effective_exclude_patterns(exclude, extension_config)
-            include_spec = _compile_pathspec(effective_include)
-            exclude_spec = _compile_pathspec(effective_exclude)
-            files = _scan_directory(root, include_spec, exclude_spec, max_size, workers)
+            scope = build_scan_scope(root, include=include, exclude=exclude)
+            files = _scan_directory(
+                root,
+                scope.include_spec,
+                scope.exclude_spec,
+                max_size,
+                workers,
+                ignore_specs=scope.ignore_specs,
+            )
         except Exception:
             shutil.rmtree(root, ignore_errors=True)
             raise
@@ -278,10 +287,13 @@ def scan_source(
     root = Path(source).expanduser().resolve()
     if not root.exists():
         raise FileNotFoundError(f"Source path not found: {root}")
-    extension_config = _load_extension_config(root)
-    effective_include = include or _build_default_include_patterns(extension_config)
-    effective_exclude = _build_effective_exclude_patterns(exclude, extension_config)
-    include_spec = _compile_pathspec(effective_include)
-    exclude_spec = _compile_pathspec(effective_exclude)
-    files = _scan_directory(root, include_spec, exclude_spec, max_size, workers)
+    scope = build_scan_scope(root, include=include, exclude=exclude)
+    files = _scan_directory(
+        root,
+        scope.include_spec,
+        scope.exclude_spec,
+        max_size,
+        workers,
+        ignore_specs=scope.ignore_specs,
+    )
     return ScanResult(root=root, files=files, source=str(root), repo_name=root.name)

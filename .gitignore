@@ -3,6 +3,7 @@
 logs/
 run.pid
 *.txt
+!requirements.txt
 *.zip
 __pycache__
 *.pyc
@@ -19,3 +20,4 @@ dist/
 build/
 *.egg-info/
 /.vscode
+.cli-proxy/runtime/

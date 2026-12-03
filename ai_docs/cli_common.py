@@ -6,6 +6,7 @@ from typing import Optional, Set
 
 from .config import parse_bool_env, parse_int_env
 from .generation_config import GenerationConfig, parse_section_list
+from .generator import generate_docs, generate_docs_async
 from .llm import from_env
 from .prompts import PromptStore, load_prompt_overrides
 from .scanner import ScanResult, scan_source
@@ -28,6 +29,25 @@ def close_llm(llm) -> None:
     aclose = getattr(llm, "aclose", None)
     if aclose is not None:
         asyncio.run(aclose())
+
+
+def run_generate_docs(*, llm, generate_fn=None, **kwargs) -> None:
+    if generate_fn is not None and generate_fn is not generate_docs:
+        try:
+            generate_fn(llm=llm, **kwargs)
+        finally:
+            close_llm(llm)
+        return
+
+    async def _run() -> None:
+        try:
+            await generate_docs_async(llm=llm, **kwargs)
+        finally:
+            aclose = getattr(llm, "aclose", None)
+            if aclose is not None:
+                await aclose()
+
+    asyncio.run(_run())
 
 
 def resolve_threads(arg_threads: Optional[int]) -> int:

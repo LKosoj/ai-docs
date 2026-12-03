@@ -61,6 +61,18 @@ class FormatCitationTests(unittest.TestCase):
         citation = format_citation("ai_docs\\cli.py", None)
         self.assertIn("`ai_docs/cli.py`", citation)
 
+    def test_english_citation_without_url(self):
+        self.assertEqual(
+            format_citation("ai_docs/cli.py", None, language="en"),
+            "*Source:* `ai_docs/cli.py`",
+        )
+
+    def test_english_citation_with_url(self):
+        self.assertEqual(
+            format_citation("ai_docs/cli.py", "https://github.com/u/r/blob/main/", language="en"),
+            "*Source:* [`ai_docs/cli.py`](https://github.com/u/r/blob/main/ai_docs/cli.py)",
+        )
+
 
 class ActiveSourceUrlTests(unittest.TestCase):
     def tearDown(self):
