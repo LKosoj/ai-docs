@@ -8,7 +8,7 @@ from typing import List, Optional, Sequence
 from dotenv import load_dotenv
 
 from .cache import CacheError
-from .cli_common import close_llm, prepare_run_context
+from .cli_common import prepare_run_context, run_generate_docs
 from .config import ConfigError
 from .generator import GenerationError, generate_docs
 from .logging_utils import configure_logging
@@ -51,6 +51,10 @@ def _add_gen_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_lint_args(parser: argparse.ArgumentParser) -> None:
     _add_common_scan_args(parser)
+    parser.add_argument(
+        "--output",
+        help="Output root directory. Defaults to source for local paths",
+    )
 
 
 def _add_prdiff_args(parser: argparse.ArgumentParser) -> None:
@@ -142,7 +146,8 @@ def _run_gen(args: argparse.Namespace) -> int:
 
     try:
         print(f"[ai-docs] generate: readme={args.readme or not args.mkdocs} mkdocs={args.mkdocs or not args.readme}")
-        generate_docs(
+        run_generate_docs(
+            generate_fn=generate_docs,
             files=context.scan_result.files,
             output_root=context.output_root,
             cache_dir=context.output_root / args.cache_dir,
@@ -157,7 +162,6 @@ def _run_gen(args: argparse.Namespace) -> int:
             generation_config=context.generation_config,
         )
     finally:
-        close_llm(llm)
         if is_url(args.source):
             shutil.rmtree(context.scan_result.root, ignore_errors=True)
     return 0

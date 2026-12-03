@@ -5,7 +5,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ai_docs.generator_shared import get_cached_text
-from ai_docs.summary import _needs_doxygen_fix, summarize_file_outputs, write_summary
+from ai_docs.summary import (
+    MAX_SUMMARY_CHUNK_TOKENS,
+    _needs_doxygen_fix,
+    _summary_chunk_tokens,
+    summarize_file,
+    summarize_file_outputs,
+    write_summary,
+)
 
 
 class FakeLLM:
@@ -28,6 +35,36 @@ class SummaryTests(unittest.TestCase):
     def test_needs_doxygen_fix_detects_numbered_list(self):
         self.assertTrue(_needs_doxygen_fix("Summary\n1. пункт"))
         self.assertTrue(_needs_doxygen_fix("Summary\n10. пункт"))
+
+    def test_needs_doxygen_fix_allows_horizontal_rule_separator(self):
+        self.assertFalse(_needs_doxygen_fix("Intro.\n\nfn_one()\nDoes one.\n---\nfn_two()\nDoes two."))
+        self.assertFalse(_needs_doxygen_fix("Intro.\n  ---  \nfn_two()"))
+
+    def test_needs_doxygen_fix_still_detects_bullet_lists(self):
+        self.assertTrue(_needs_doxygen_fix("Summary\n- пункт"))
+        self.assertTrue(_needs_doxygen_fix("Summary\n* пункт"))
+        self.assertTrue(_needs_doxygen_fix("Summary\n• пункт"))
+
+    def test_module_summary_with_separator_does_not_trigger_reformat(self):
+        llm = FakeLLM(
+            [
+                "<overview_summary>Short intro.</overview_summary>"
+                "<module_summary>Module intro.\n\nfn_one()\nDoes one.\n---\nfn_two()\nDoes two.</module_summary>",
+            ]
+        )
+        outputs = asyncio.run(
+            summarize_file_outputs(
+                "def fn_one(): pass\ndef fn_two(): pass",
+                "code",
+                [],
+                llm,
+                {},
+                llm.model,
+                include_module_summary=True,
+            )
+        )
+        self.assertIn("---", outputs["module_summary"])
+        self.assertEqual(len(llm.calls), 1)
 
     def test_code_summary_reuses_module_intro(self):
         llm = FakeLLM(
@@ -94,7 +131,6 @@ class SummaryTests(unittest.TestCase):
                 "<overview_summary>Chunk one intro.</overview_summary><module_summary>fn_one()</module_summary>",
                 "<overview_summary>Chunk two intro.</overview_summary><module_summary>fn_two()</module_summary>",
                 "<overview_summary>Combined short intro.</overview_summary><module_summary>Combined intro.\n\nfn_one()\n---\nfn_two()</module_summary>",
-                "Combined intro.\n\nfn_one()\n---\nfn_two()",
             ]
         )
         with patch("ai_docs.summary.chunk_text", return_value=["chunk-one", "chunk-two"]):
@@ -111,7 +147,7 @@ class SummaryTests(unittest.TestCase):
             )
         self.assertEqual(outputs["summary"], "Combined short intro.")
         self.assertIn("fn_two()", outputs["module_summary"])
-        self.assertEqual(len(llm.calls), 4)
+        self.assertEqual(len(llm.calls), 3)
 
     def test_summary_chunk_size_uses_llm_budget(self):
         llm = FakeLLM(["summary"])
@@ -129,6 +165,74 @@ class SummaryTests(unittest.TestCase):
 
         self.assertEqual(outputs["summary"], "summary")
         self.assertEqual(chunk_text.call_args.kwargs["max_tokens"], 600)
+
+    def test_summary_chunk_size_adapts_up_to_max_limit(self):
+        llm_mid = FakeLLM([])
+        llm_mid.context_limit = 4096
+        llm_mid.max_tokens = 1200
+        self.assertEqual(_summary_chunk_tokens(llm_mid), 2696)
+
+        llm_large = FakeLLM([])
+        llm_large.context_limit = 16384
+        llm_large.max_tokens = 1200
+        self.assertEqual(_summary_chunk_tokens(llm_large), MAX_SUMMARY_CHUNK_TOKENS)
+
+    def test_empty_files_english_outputs(self):
+        llm = FakeLLM([])
+
+        code_outputs = asyncio.run(
+            summarize_file_outputs(
+                "",
+                "code",
+                [],
+                llm,
+                {},
+                llm.model,
+                include_module_summary=True,
+                language="en",
+            )
+        )
+        self.assertEqual(code_outputs["summary"], "Empty file with no executable content.")
+        self.assertIn("Empty file:", code_outputs["module_summary"])
+
+        config_outputs = asyncio.run(
+            summarize_file_outputs(
+                " ",
+                "config",
+                [],
+                llm,
+                {},
+                llm.model,
+                include_config_summary=True,
+                language="en",
+            )
+        )
+        self.assertEqual(config_outputs["summary"], "Empty configuration file with no defined parameters.")
+        self.assertIn("Empty file:", config_outputs["config_summary"])
+
+        plain_outputs = asyncio.run(
+            summarize_file_outputs("", "docs", [], llm, {}, llm.model, language="en")
+        )
+        self.assertEqual(plain_outputs["summary"], "Empty file with no content.")
+        self.assertEqual(llm.calls, [])
+
+    def test_summarize_file_passes_english_prompts(self):
+        llm = FakeLLM(["English summary"])
+        result = asyncio.run(
+            summarize_file(
+                "services:\n  web: {}",
+                "infra",
+                ["docker"],
+                llm,
+                {},
+                llm.model,
+                language="en",
+            )
+        )
+        self.assertEqual(result, "English summary")
+        system_prompt = llm.calls[0][0]["content"]
+        self.assertIn("You are a technical documentation expert", system_prompt)
+        self.assertIn("This file belongs to infrastructure: docker", system_prompt)
 
     def test_missing_module_summary_tag_fails_explicitly(self):
         llm = FakeLLM(["<overview_summary>Short intro.</overview_summary>"])

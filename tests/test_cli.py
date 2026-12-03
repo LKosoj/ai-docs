@@ -1,4 +1,6 @@
+import asyncio
 import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -30,6 +32,10 @@ class ParseArgsTests(unittest.TestCase):
     def test_lint_with_quiet(self):
         args = parse_args(["lint", "--source", ".", "--quiet"])
         self.assertTrue(args.quiet)
+
+    def test_lint_with_output(self):
+        args = parse_args(["lint", "--source", ".", "--output", "/tmp/out"])
+        self.assertEqual(args.output, "/tmp/out")
 
     def test_prdiff_default_base_is_main(self):
         args = parse_args(["pr-diff", "--source", "."])
@@ -125,15 +131,22 @@ class ParseArgsTests(unittest.TestCase):
 
 
 class LintCommandTests(unittest.TestCase):
-    def _make_args(self, source: Path, cache_dir: str = ".ai_docs_cache") -> object:
+    def _make_args(
+        self,
+        source: Path,
+        cache_dir: str = ".ai_docs_cache",
+        output: str | None = None,
+        threads: int | None = 1,
+    ) -> object:
         import argparse
         ns = argparse.Namespace(
             source=str(source),
             include=None,
             exclude=None,
             max_size=200_000,
-            threads=1,
+            threads=threads,
             cache_dir=cache_dir,
+            output=output,
             quiet=False,
         )
         return ns
@@ -200,6 +213,40 @@ class LintCommandTests(unittest.TestCase):
 
         self.assertEqual(rc, 2)
         scan.assert_not_called()
+
+    def test_lint_uses_output_option_for_cache_dir(self):
+        from ai_docs.cli_lint import run_lint
+        from ai_docs.cache import CacheManager
+        from ai_docs.generator_cache import build_file_map
+        from ai_docs.scanner import scan_source
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            out = base / "out"
+            root.mkdir()
+            out.mkdir()
+            (root / "a.py").write_text("print(1)\n", encoding="utf-8")
+            scan = scan_source(str(root), workers=1)
+            cache = CacheManager(out / ".ai_docs_cache")
+            cache.save_index({"files": build_file_map(scan.files), "sections": {}})
+
+            rc = run_lint(self._make_args(root, output=str(out)))
+            self.assertEqual(rc, 0)
+
+    def test_lint_respects_ai_docs_threads_env(self):
+        from ai_docs.cli_lint import run_lint
+        from ai_docs.scanner import ScanResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_scan = ScanResult(root=root, files=[], source=str(root), repo_name=root.name)
+            with patch.dict(os.environ, {"AI_DOCS_THREADS": "7"}, clear=False), \
+                 patch("ai_docs.cli_lint.scan_source", return_value=fake_scan) as scan:
+                rc = run_lint(self._make_args(root, threads=None))
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(scan.call_args.kwargs["workers"], 7)
 
 
 class PrDiffCommandTests(unittest.TestCase):
@@ -281,6 +328,77 @@ class PrDiffCommandTests(unittest.TestCase):
         self.assertEqual({item["path"] for item in kwargs["files"]}, {"a.py", "b.py"})
         self.assertEqual(kwargs["changed_paths"], {"a.py"})
         self.assertEqual(kwargs["deleted_paths"], set())
+        self.assertTrue(kwargs["write_readme_flag"])
+        self.assertTrue(kwargs["write_mkdocs"])
+
+    def test_prdiff_explicit_target_flags(self):
+        from ai_docs.cli_prdiff import run_prdiff
+
+        def git(root: Path, *args: str) -> None:
+            subprocess.run(
+                ["git", "-C", str(root), *args],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git(root, "init")
+            git(root, "checkout", "-b", "main")
+            (root / "a.py").write_text("print(1)\n", encoding="utf-8")
+            git(root, "add", ".")
+            git(root, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-m", "init")
+            git(root, "checkout", "-b", "feature")
+            (root / "a.py").write_text("print(2)\n", encoding="utf-8")
+            git(root, "add", "a.py")
+            git(root, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-m", "change a")
+
+            args = self._make_args(root)
+            args.readme = True
+            args.mkdocs = False
+            with patch("ai_docs.cli_common.from_env", return_value=object()), \
+                 patch("ai_docs.cli_prdiff.generate_docs") as generate:
+                rc = run_prdiff(args)
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(generate.call_args.kwargs["write_readme_flag"])
+        self.assertFalse(generate.call_args.kwargs["write_mkdocs"])
+
+    def test_prdiff_works_from_git_subdirectory(self):
+        from ai_docs.cli_prdiff import run_prdiff
+
+        def git(root: Path, *args: str) -> None:
+            subprocess.run(
+                ["git", "-C", str(root), *args],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / "pkg"
+            sub.mkdir()
+            git(root, "init")
+            git(root, "checkout", "-b", "main")
+            (sub / "a.py").write_text("print(1)\n", encoding="utf-8")
+            (sub / "b.py").write_text("print(2)\n", encoding="utf-8")
+            git(root, "add", ".")
+            git(root, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-m", "init")
+            git(root, "checkout", "-b", "feature")
+            (sub / "a.py").write_text("print(3)\n", encoding="utf-8")
+            git(root, "add", "pkg/a.py")
+            git(root, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-m", "change sub a")
+
+            with patch("ai_docs.cli_common.from_env", return_value=object()), \
+                 patch("ai_docs.cli_prdiff.generate_docs") as generate:
+                rc = run_prdiff(self._make_args(sub))
+
+        self.assertEqual(rc, 0)
+        kwargs = generate.call_args.kwargs
+        self.assertEqual({item["path"] for item in kwargs["files"]}, {"a.py", "b.py"})
+        self.assertEqual(kwargs["changed_paths"], {"a.py"})
 
     def test_prdiff_filters_deleted_paths_outside_scan_scope(self):
         from ai_docs.cli_prdiff import run_prdiff
@@ -347,6 +465,46 @@ class PrDiffCommandTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         create_llm.assert_not_called()
         generate.assert_not_called()
+
+
+class RunGenerateDocsTests(unittest.TestCase):
+    def test_run_generate_docs_closes_llm_in_same_event_loop(self):
+        from ai_docs.cli_common import run_generate_docs
+
+        loops = {}
+
+        class FakeLLM:
+            async def aclose(self):
+                loops["close"] = asyncio.get_running_loop()
+
+        async def fake_generate_async(**kwargs):
+            loops["generate"] = asyncio.get_running_loop()
+
+        with patch("ai_docs.cli_common.generate_docs_async", side_effect=fake_generate_async):
+            run_generate_docs(llm=FakeLLM(), files=[])
+
+        self.assertIn("generate", loops)
+        self.assertIn("close", loops)
+        self.assertIs(loops["generate"], loops["close"])
+
+    def test_run_generate_docs_closes_llm_in_same_event_loop_on_error(self):
+        from ai_docs.cli_common import run_generate_docs
+
+        loops = {}
+
+        class FakeLLM:
+            async def aclose(self):
+                loops["close"] = asyncio.get_running_loop()
+
+        async def fake_generate_async(**kwargs):
+            loops["generate"] = asyncio.get_running_loop()
+            raise GenerationError(["failed"])
+
+        with patch("ai_docs.cli_common.generate_docs_async", side_effect=fake_generate_async):
+            with self.assertRaises(GenerationError):
+                run_generate_docs(llm=FakeLLM(), files=[])
+
+        self.assertIs(loops["generate"], loops["close"])
 
 
 if __name__ == "__main__":

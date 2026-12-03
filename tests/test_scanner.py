@@ -202,6 +202,94 @@ class ScannerTests(unittest.TestCase):
 
             load_ignore.assert_called_once_with(root)
 
+    def test_scan_prunes_directory_patterns_from_gitignore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".gitignore").write_text("logs/\n", encoding="utf-8")
+            (root / "app.py").write_text("print('hi')", encoding="utf-8")
+            logs_dir = root / "logs" / "nested"
+            logs_dir.mkdir(parents=True)
+            (logs_dir / "trace.py").write_text("print('trace')", encoding="utf-8")
+
+            scope = build_scan_scope(root)
+            self.assertTrue(
+                scanner_module._should_prune_dir("logs", scope.exclude_spec, scope.ignore_specs)
+            )
+
+            visited_dirs = []
+            seen_root_dirnames = None
+            original_walk = scanner_module.os.walk
+
+            def recording_walk(*args, **kwargs):
+                nonlocal seen_root_dirnames
+                for dirpath, dirnames, filenames in original_walk(*args, **kwargs):
+                    visited_dirs.append(Path(dirpath))
+                    if Path(dirpath) == root:
+                        seen_root_dirnames = dirnames
+                    yield dirpath, dirnames, filenames
+
+            with patch("ai_docs.scanner.os.walk", side_effect=recording_walk):
+                result = scan_source(str(root), workers=1)
+
+            paths = {f["path"] for f in result.files}
+            self.assertIn("app.py", paths)
+            self.assertNotIn("logs/nested/trace.py", paths)
+            self.assertIsNotNone(seen_root_dirnames)
+            self.assertNotIn("logs", seen_root_dirnames)
+            self.assertNotIn(root / "logs", visited_dirs)
+            self.assertNotIn(logs_dir, visited_dirs)
+
+    def test_clone_repo_preserves_git_substring_in_repo_name(self):
+        with patch("ai_docs.scanner.subprocess.check_call") as check_call:
+            tmpdir, repo_name = scanner_module._clone_repo("https://example.com/org/my.github.repo.git")
+        try:
+            check_call.assert_called_once()
+            self.assertEqual(repo_name, "my.github.repo")
+        finally:
+            if tmpdir.exists():
+                scanner_module.shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_scan_preserves_gitignore_allowlist_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".gitignore").write_text("*\n!src/\n!src/app.py\n", encoding="utf-8")
+            (root / "ignored.py").write_text("print('no')", encoding="utf-8")
+            src_dir = root / "src"
+            src_dir.mkdir()
+            (src_dir / "app.py").write_text("print('yes')", encoding="utf-8")
+            (src_dir / "other.py").write_text("print('no')", encoding="utf-8")
+
+            scope = build_scan_scope(root)
+            self.assertFalse(
+                scanner_module._should_prune_dir("src", scope.exclude_spec, scope.ignore_specs)
+            )
+
+            result = scan_source(str(root), workers=1)
+            paths = {f["path"] for f in result.files}
+            self.assertIn("src/app.py", paths)
+            self.assertNotIn("ignored.py", paths)
+
+    def test_scan_preserves_negated_file_inside_ignored_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".gitignore").write_text("logs/**\n!logs/keep.py\n", encoding="utf-8")
+            (root / "app.py").write_text("print('hi')", encoding="utf-8")
+            logs_dir = root / "logs"
+            logs_dir.mkdir()
+            (logs_dir / "keep.py").write_text("print('keep')", encoding="utf-8")
+            (logs_dir / "drop.py").write_text("print('drop')", encoding="utf-8")
+
+            scope = build_scan_scope(root)
+            self.assertFalse(
+                scanner_module._should_prune_dir("logs", scope.exclude_spec, scope.ignore_specs)
+            )
+
+            result = scan_source(str(root), workers=1)
+            paths = {f["path"] for f in result.files}
+            self.assertIn("app.py", paths)
+            self.assertIn("logs/keep.py", paths)
+            self.assertNotIn("logs/drop.py", paths)
+
 
 if __name__ == "__main__":
     unittest.main()

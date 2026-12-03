@@ -4,7 +4,13 @@ from typing import Dict, List, Optional
 
 import yaml
 
-from .generator_shared import DOMAIN_TITLES, NavItem, nav_item_doc_path, nav_item_label_path
+from .generator_shared import (
+    DOMAIN_TITLES,
+    NavItem,
+    is_english,
+    nav_item_doc_path,
+    nav_item_label_path,
+)
 
 
 class _YamlPythonName(str):
@@ -30,43 +36,70 @@ def build_mkdocs_yaml(
     has_modules: bool = False,
     module_nav_paths: Optional[List[NavItem]] = None,
     project_config_nav_paths: Optional[List[NavItem]] = None,
+    language: str = "ru",
 ) -> str:
+    en = is_english(language)
+    labels = (
+        {
+            "home": "Home",
+            "overview": "Overview",
+            "project_overview": "Project Overview",
+            "architecture": "Architecture",
+            "runtime": "Runtime",
+            "dependencies": "Dependencies",
+            "testing": "Testing",
+            "conventions": "Conventions",
+            "glossary": "Glossary",
+            "configs": "Configs",
+            "project_config": "Project Configuration",
+            "modules": "Modules",
+            "changes": "Changes",
+        }
+        if en
+        else {
+            "home": "Главная",
+            "overview": "Обзор",
+            "project_overview": "Обзор проекта",
+            "architecture": "Архитектура",
+            "runtime": "Запуск",
+            "dependencies": "Зависимости",
+            "testing": "Тестирование",
+            "conventions": "Соглашения",
+            "glossary": "Глоссарий",
+            "configs": "Конфиги",
+            "project_config": "Конфигурация проекта",
+            "modules": "Модули",
+            "changes": "Изменения",
+        }
+    )
+
     nav = [
-        {"Главная": "index.md"},
+        {labels["home"]: "index.md"},
     ]
-    nav.append({"Обзор": [{"Обзор проекта": "overview.md"}]})
-    if "architecture" in sections:
-        nav.append({"Архитектура": "architecture.md"})
-    if "runtime" in sections:
-        nav.append({"Запуск": "runtime.md"})
-    if "dependencies" in sections:
-        nav.append({"Зависимости": "dependencies.md"})
-    if "testing" in sections:
-        nav.append({"Тестирование": "testing.md"})
-    if "conventions" in sections:
-        nav.append({"Соглашения": "conventions.md"})
-    if "glossary" in sections:
-        nav.append({"Глоссарий": "glossary.md"})
+    nav.append({labels["overview"]: [{labels["project_overview"]: "overview.md"}]})
+    for key in ("architecture", "runtime", "dependencies", "testing", "conventions", "glossary"):
+        if key in sections:
+            nav.append({labels[key]: f"{key}.md"})
 
     if configs:
         cfg_nav: List[Dict[str, str]] = []
         for key, filename in configs.items():
             title = DOMAIN_TITLES.get(key, key)
             cfg_nav.append({title: f"configs/{filename}"})
-        nav.append({"Конфиги": cfg_nav})
+        nav.append({labels["configs"]: cfg_nav})
 
     if project_config_nav_paths:
-        project_cfg_nav: List[Dict[str, object]] = [{"Обзор": "configs/index.md"}]
+        project_cfg_nav: List[Dict[str, object]] = [{labels["overview"]: "configs/index.md"}]
         project_cfg_nav.extend(_build_tree_nav(project_config_nav_paths, "configs/files/"))
-        nav.append({"Конфигурация проекта": project_cfg_nav})
+        nav.append({labels["project_config"]: project_cfg_nav})
 
     if has_modules:
-        modules_nav: List[Dict[str, object]] = [{"Обзор": "modules/index.md"}]
+        modules_nav: List[Dict[str, object]] = [{labels["overview"]: "modules/index.md"}]
         if module_nav_paths:
             modules_nav.extend(_build_tree_nav(module_nav_paths, "modules/"))
-        nav.append({"Модули": modules_nav})
+        nav.append({labels["modules"]: modules_nav})
 
-    nav.append({"Изменения": "changes.md"})
+    nav.append({labels["changes"]: "changes.md"})
 
     data = {
         "site_name": site_name,

@@ -2,13 +2,13 @@ import asyncio
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, TypedDict
 
-from .generator_shared import first_paragraph
+from .generator_shared import first_paragraph, is_english
 from .prompts import CONFIG_TAG, MODULE_TAG, OVERVIEW_TAG, PromptStore, active as _prompts
 from .tokenizer import chunk_text
 from .utils import ensure_dir, sha256_text
 
 
-SUMMARY_CHUNK_TOKEN_LIMIT = 1800
+MAX_SUMMARY_CHUNK_TOKENS = 6000
 MIN_SUMMARY_CHUNK_TOKENS = 256
 
 
@@ -22,19 +22,27 @@ def _empty_file_outputs(
     file_type: str,
     include_module_summary: bool,
     include_config_summary: bool,
+    language: str = "ru",
 ) -> SummaryOutputs:
     outputs: SummaryOutputs = {}
+    is_en = is_english(language)
     if include_config_summary and file_type == "config":
-        config_summary = "Файл пустой: секции, ключи и параметры не определены."
-        outputs["config_summary"] = config_summary
-        outputs["summary"] = "Пустой конфигурационный файл без заданных параметров."
+        if is_en:
+            outputs["config_summary"] = "Empty file: no sections, keys, or parameters are defined."
+            outputs["summary"] = "Empty configuration file with no defined parameters."
+        else:
+            outputs["config_summary"] = "Файл пустой: секции, ключи и параметры не определены."
+            outputs["summary"] = "Пустой конфигурационный файл без заданных параметров."
         return outputs
     if include_module_summary:
-        module_summary = "Файл пустой: публичные функции, классы и модульная логика не определены."
-        outputs["module_summary"] = module_summary
-        outputs["summary"] = "Пустой файл без исполняемого содержимого."
+        if is_en:
+            outputs["module_summary"] = "Empty file: no public functions, classes, or module logic are defined."
+            outputs["summary"] = "Empty file with no executable content."
+        else:
+            outputs["module_summary"] = "Файл пустой: публичные функции, классы и модульная логика не определены."
+            outputs["summary"] = "Пустой файл без исполняемого содержимого."
         return outputs
-    outputs["summary"] = "Пустой файл без содержимого."
+    outputs["summary"] = "Empty file with no content." if is_en else "Пустой файл без содержимого."
     return outputs
 
 
@@ -45,7 +53,7 @@ def _needs_doxygen_fix(text: str) -> bool:
         stripped = line.strip()
         if stripped.startswith("#"):
             return True
-        if stripped.startswith(("-", "*", "•")):
+        if stripped != "---" and stripped.startswith(("- ", "* ", "•")):
             return True
         dot_idx = stripped.find(".")
         if dot_idx > 0 and stripped[:dot_idx].isdigit():
@@ -57,6 +65,9 @@ def _needs_doxygen_fix(text: str) -> bool:
         "обработка ошибок",
         "интеграции",
         "ключевые структуры данных:",
+        "main functions",
+        "key features",
+        "key data structures:",
         "##",
     ]
     return any(marker in lowered for marker in noisy_markers)
@@ -71,11 +82,12 @@ async def _normalize_module_summary(
     llm_client,
     llm_cache: Dict[str, str],
     prompt_store: Optional[PromptStore] = None,
+    language: str = "ru",
 ) -> str:
     if not _needs_doxygen_fix(summary):
         return summary
     messages = [
-        {"role": "system", "content": _prompt_store(prompt_store).module_summary_reformat()},
+        {"role": "system", "content": _prompt_store(prompt_store).module_summary_reformat(language=language)},
         {"role": "user", "content": summary},
     ]
     return (await llm_client.chat(messages, cache=llm_cache)).strip()
@@ -86,11 +98,12 @@ async def _normalize_config_summary(
     llm_client,
     llm_cache: Dict[str, str],
     prompt_store: Optional[PromptStore] = None,
+    language: str = "ru",
 ) -> str:
     if not _needs_doxygen_fix(summary):
         return _format_config_blocks(summary)
     messages = [
-        {"role": "system", "content": _prompt_store(prompt_store).config_summary_reformat()},
+        {"role": "system", "content": _prompt_store(prompt_store).config_summary_reformat(language=language)},
         {"role": "user", "content": summary},
     ]
     return _format_config_blocks((await llm_client.chat(messages, cache=llm_cache)).strip())
@@ -102,7 +115,7 @@ def _format_config_blocks(text: str) -> str:
         return text.strip()
     output: List[str] = []
     i = 0
-    headers = {"Секции и ключи", "Важные параметры"}
+    headers = {"Секции и ключи", "Важные параметры", "Sections and keys", "Important parameters"}
     while i < len(lines):
         line = lines[i].strip()
         if line in headers:
@@ -189,7 +202,7 @@ def _summary_chunk_tokens(llm_client) -> int:
     context_limit = int(getattr(llm_client, "context_limit", 8192))
     max_response_tokens = int(getattr(llm_client, "max_tokens", 1200))
     budget = context_limit - max_response_tokens - 200
-    return max(MIN_SUMMARY_CHUNK_TOKENS, min(SUMMARY_CHUNK_TOKEN_LIMIT, budget))
+    return max(MIN_SUMMARY_CHUNK_TOKENS, min(MAX_SUMMARY_CHUNK_TOKENS, budget))
 
 
 async def _summarize_structured_chunks(
@@ -215,9 +228,16 @@ async def _summarize_structured_chunks(
     return overview_summary, detailed_summary
 
 
-def _summary_prompt(file_type: str, domains: List[str], prompt_store: Optional[PromptStore]) -> str:
-    base = _prompt_store(prompt_store).summary()
+def _summary_prompt(
+    file_type: str,
+    domains: List[str],
+    prompt_store: Optional[PromptStore],
+    language: str = "ru",
+) -> str:
+    base = _prompt_store(prompt_store).summary(language=language)
     if file_type == "infra" or domains:
+        if is_english(language):
+            return base + "\nThis file belongs to infrastructure: " + ", ".join(domains)
         return base + "\nФайл относится к инфраструктуре: " + ", ".join(domains)
     return base
 
@@ -232,17 +252,23 @@ async def summarize_file_outputs(
     include_module_summary: bool = False,
     include_config_summary: bool = False,
     prompt_store: Optional[PromptStore] = None,
+    language: str = "ru",
 ) -> SummaryOutputs:
     outputs: SummaryOutputs = {}
 
     if not content.strip():
-        return _empty_file_outputs(file_type, include_module_summary, include_config_summary)
+        return _empty_file_outputs(
+            file_type,
+            include_module_summary,
+            include_config_summary,
+            language=language,
+        )
 
     if include_config_summary and file_type == "config":
         overview_summary, config_summary = await _summarize_structured_chunks(
             content,
-            _prompt_store(prompt_store).config_summary_bundle(),
-            _prompt_store(prompt_store).config_summary_bundle_combine(),
+            _prompt_store(prompt_store).config_summary_bundle(language=language),
+            _prompt_store(prompt_store).config_summary_bundle_combine(language=language),
             CONFIG_TAG,
             llm_client,
             llm_cache,
@@ -253,6 +279,7 @@ async def summarize_file_outputs(
             llm_client,
             llm_cache,
             prompt_store,
+            language=language,
         )
         outputs["config_summary"] = config_summary
         outputs["summary"] = overview_summary or first_paragraph(config_summary) or config_summary
@@ -261,8 +288,8 @@ async def summarize_file_outputs(
     if include_module_summary:
         overview_summary, module_summary = await _summarize_structured_chunks(
             content,
-            _prompt_store(prompt_store).module_summary_bundle(),
-            _prompt_store(prompt_store).module_summary_bundle_combine(),
+            _prompt_store(prompt_store).module_summary_bundle(language=language),
+            _prompt_store(prompt_store).module_summary_bundle_combine(language=language),
             MODULE_TAG,
             llm_client,
             llm_cache,
@@ -273,6 +300,7 @@ async def summarize_file_outputs(
             llm_client,
             llm_cache,
             prompt_store,
+            language=language,
         )
         outputs["module_summary"] = module_summary
         outputs["summary"] = overview_summary or first_paragraph(module_summary) or module_summary
@@ -280,8 +308,8 @@ async def summarize_file_outputs(
 
     outputs["summary"] = await _summarize_chunks(
         content,
-        _summary_prompt(file_type, domains, prompt_store),
-        _prompt_store(prompt_store).summary_combine(),
+        _summary_prompt(file_type, domains, prompt_store, language=language),
+        _prompt_store(prompt_store).summary_combine(language=language),
         llm_client,
         llm_cache,
         model,
@@ -299,6 +327,7 @@ async def summarize_file(
     model: str,
     detailed: bool = False,
     prompt_store: Optional[PromptStore] = None,
+    language: str = "ru",
 ) -> str:
     outputs = await summarize_file_outputs(
         content,
@@ -310,6 +339,7 @@ async def summarize_file(
         include_module_summary=detailed and file_type != "config",
         include_config_summary=detailed and file_type == "config",
         prompt_store=prompt_store,
+        language=language,
     )
     if detailed and file_type == "config":
         return outputs.get("config_summary", "")

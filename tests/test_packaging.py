@@ -1,4 +1,5 @@
 import os
+import re
 import tarfile
 import tempfile
 import unittest
@@ -59,9 +60,18 @@ class PackagingTests(unittest.TestCase):
     def test_runtime_requirements_match_pyproject_dependencies(self):
         root = Path(__file__).resolve().parents[1]
         pyproject = tomli.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-        project_deps = set(pyproject["project"]["dependencies"])
+        raw_project_deps = pyproject["project"]["dependencies"]
+
+        def _pkg_name(spec: str) -> str:
+            return re.split(r"[<>=!~;\s\[]", spec, maxsplit=1)[0].strip().lower()
+
+        for dep in raw_project_deps:
+            with self.subTest(dep=dep):
+                self.assertRegex(dep, r"(>=|~=|==)")
+
+        project_deps = {_pkg_name(dep) for dep in raw_project_deps}
         requirements = {
-            line.strip()
+            _pkg_name(line.strip())
             for line in (root / "requirements.txt").read_text(encoding="utf-8").splitlines()
             if line.strip() and not line.strip().startswith("#")
         }

@@ -1,11 +1,13 @@
 import os
 import re
+import subprocess
+import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List
-import time
 
-from .generator_shared import DOMAIN_TITLES, SECTION_TITLES, NavItem, build_docs_index
+from .generator_shared import DOMAIN_TITLES, SECTION_TITLES, NavItem, build_docs_index, get_section_titles
 from .mkdocs import build_mkdocs_yaml, write_docs_files
 
 
@@ -18,13 +20,10 @@ def add_mermaid_asset(docs_files: Dict[str, str]) -> None:
 
 
 def write_docs(
-    output_root: Path,
     docs_dir: Path,
     docs_files: Dict[str, str],
     file_map: Dict[str, Dict],
-    module_pages: Dict[str, str],
-    config_pages: Dict[str, str],
-    has_changes: bool,
+    language: str = "ru",
 ) -> None:
     index_source_files = dict(docs_files)
     add_mermaid_asset(docs_files)
@@ -65,7 +64,13 @@ def write_docs(
     elif docs_dir.exists():
         print("[ai-docs] cleanup docs: skipped (no docs files)")
 
-    docs_index = build_docs_index(docs_dir, index_source_files, file_map, SECTION_TITLES)
+    docs_index = build_docs_index(
+        docs_dir,
+        index_source_files,
+        file_map,
+        get_section_titles(language),
+        language=language,
+    )
     docs_files["_index.json"] = _serialize_index(docs_index)
     write_docs_files(docs_dir, {"_index.json": docs_files["_index.json"]})
 
@@ -85,22 +90,22 @@ def build_mkdocs(
     configs_written: Dict[str, str],
     write_mkdocs: bool,
     local_site: bool,
+    language: str = "ru",
 ) -> None:
     if not write_mkdocs:
         return
     print("[ai-docs] mkdocs: build")
     mkdocs_yaml = build_mkdocs_yaml(
         site_name=output_root.name,
-        sections=SECTION_TITLES,
+        sections=get_section_titles(language),
         configs=configs_written,
         has_modules=bool(module_nav_paths),
         module_nav_paths=module_nav_paths if module_nav_paths else None,
         project_config_nav_paths=config_nav_paths if config_nav_paths else None,
         local_site=local_site,
+        language=language,
     )
     (output_root / "mkdocs.yml").write_text(mkdocs_yaml, encoding="utf-8")
-    import subprocess
-    import sys
 
     # Always run MkDocs via the same interpreter as ai-docs.
     #
@@ -108,7 +113,10 @@ def build_mkdocs(
     # Python environment where plugins (e.g. mkdocs-mermaid2-plugin -> `mermaid2`) are missing,
     # causing errors like "No module named 'mermaid2'".
     cmd = [sys.executable, "-m", "mkdocs", "build", "-f", "mkdocs.yml"]
-    subprocess.check_call(cmd, cwd=output_root)
+    try:
+        subprocess.check_call(cmd, cwd=output_root)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"mkdocs build failed with exit code {exc.returncode}") from exc
     _postprocess_mermaid_html(output_root / "ai_docs_site")
 
 

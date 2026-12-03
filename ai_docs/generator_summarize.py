@@ -20,6 +20,7 @@ async def summarize_entries(
     errors: List[str],
     label: str,
     prompt_store: Optional[PromptStore] = None,
+    language: str = "ru",
 ) -> None:
     if not items:
         return
@@ -54,6 +55,7 @@ async def summarize_entries(
                     include_module_summary=meta.get("type") == "code" and not is_test_path(path),
                     include_config_summary=meta.get("type") == "config",
                     prompt_store=prompt_store,
+                    language=language,
                 )
                 for output_key, content in outputs.items():
                     out_dir = output_dirs[output_key]

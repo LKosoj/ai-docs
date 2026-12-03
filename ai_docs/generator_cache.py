@@ -49,9 +49,10 @@ def save_cache_snapshot(
     cache: CacheManager,
     file_map: Dict[str, Dict],
     index_data: Dict,
-    llm_cache: Dict[str, str],
+    llm_cache: Optional[Dict[str, str]],
     use_cache: bool,
     snapshot_files: Optional[Dict[str, Dict]] = None,
+    force_llm_cache: bool = False,
 ) -> None:
     transient_keys = {"content", "summary_text", "module_summary_text", "config_summary_text"}
     files_for_snapshot = snapshot_files if snapshot_files is not None else file_map
@@ -62,9 +63,12 @@ def save_cache_snapshot(
         },
         "sections": index_data.get("sections", {}),
     }
+    if "language" in index_data:
+        snapshot["language"] = index_data["language"]
     cache.save_index(snapshot)
     if use_cache and llm_cache is not None:
-        cache.save_llm_cache(llm_cache)
+        if force_llm_cache or cache.has_llm_cache_changed(llm_cache):
+            cache.save_llm_cache(llm_cache)
 
 
 def build_masked_snapshot(

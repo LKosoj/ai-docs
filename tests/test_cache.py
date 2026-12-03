@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ai_docs.cache import CacheError, CacheManager
-from ai_docs.generator_cache import build_masked_snapshot
+from ai_docs.generator_cache import build_masked_snapshot, init_cache, save_cache_snapshot
 
 
 class CacheManagerTests(unittest.TestCase):
@@ -131,6 +131,103 @@ class CacheManagerTests(unittest.TestCase):
                 cache.save_llm_cache({"a": "one", "b": "two", "c": "three"})
 
             self.assertEqual(cache.load_llm_cache(), {"b": "two", "c": "three"})
+
+    def test_atomic_write_leaves_no_tmp_files_on_success_or_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cache = CacheManager(tmp_dir)
+
+            cache.save_index({"files": {"a.py": {"hash": "1"}}, "sections": {}})
+            self.assertEqual(list(tmp_dir.glob("*.tmp")), [])
+
+            with patch.object(Path, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    cache.save_index({"files": {"a.py": {"hash": "2"}}, "sections": {}})
+
+            self.assertEqual(list(tmp_dir.glob("*.tmp")), [])
+            self.assertEqual(cache.load_index()["files"]["a.py"]["hash"], "1")
+
+    def test_save_cache_snapshot_skips_unchanged_llm_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cache, llm_cache, index_data, _ = init_cache(cache_dir, use_cache=True)
+            file_map = {"a.py": {"hash": "1"}}
+
+            with patch.object(cache, "save_llm_cache", wraps=cache.save_llm_cache) as save_llm:
+                # First snapshot creates llm_cache.json because it does not exist yet
+                save_cache_snapshot(cache, file_map, index_data, llm_cache, use_cache=True)
+                self.assertEqual(save_llm.call_count, 1)
+                self.assertTrue(cache.llm_cache_path.exists())
+
+                # Repeated snapshot without llm_cache changes skips rewriting llm_cache.json
+                save_cache_snapshot(cache, file_map, index_data, llm_cache, use_cache=True)
+                self.assertEqual(save_llm.call_count, 1)
+
+                # Adding a new key triggers saving
+                llm_cache["k1"] = "v1"
+                save_cache_snapshot(cache, file_map, index_data, llm_cache, use_cache=True)
+                self.assertEqual(save_llm.call_count, 2)
+
+                # Updating an existing key triggers saving
+                llm_cache["k1"] = "v2"
+                save_cache_snapshot(cache, file_map, index_data, llm_cache, use_cache=True)
+                self.assertEqual(save_llm.call_count, 3)
+
+                # Another unchanged snapshot skips saving
+                save_cache_snapshot(cache, file_map, index_data, llm_cache, use_cache=True)
+                self.assertEqual(save_llm.call_count, 3)
+
+            # Re-initializing from existing llm_cache.json also skips rewrite when unchanged
+            cache2, llm_cache2, index_data2, _ = init_cache(cache_dir, use_cache=True)
+            with patch.object(cache2, "save_llm_cache", wraps=cache2.save_llm_cache) as save_llm2:
+                save_cache_snapshot(cache2, file_map, index_data2, llm_cache2, use_cache=True)
+                self.assertEqual(save_llm2.call_count, 0)
+                self.assertEqual(cache2.load_llm_cache(), {"k1": "v2"})
+
+    def test_save_cache_snapshot_force_llm_cache_rewrites_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            cache, llm_cache, index_data, _ = init_cache(cache_dir, use_cache=True)
+            file_map = {"a.py": {"hash": "1"}}
+            llm_cache["k1"] = "v1"
+
+            with patch.object(cache, "save_llm_cache", wraps=cache.save_llm_cache) as save_llm:
+                save_cache_snapshot(cache, file_map, index_data, llm_cache, use_cache=True)
+                self.assertEqual(save_llm.call_count, 1)
+
+                save_cache_snapshot(
+                    cache,
+                    file_map,
+                    index_data,
+                    llm_cache,
+                    use_cache=True,
+                    force_llm_cache=True,
+                )
+                self.assertEqual(save_llm.call_count, 2)
+
+    def test_save_cache_snapshot_pruning_skips_unchanged_and_saves_new_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp)
+            env = {**os.environ, "AI_DOCS_LLM_CACHE_MAX_ENTRIES": "2"}
+            with patch.dict(os.environ, env, clear=True):
+                cache, llm_cache, index_data, _ = init_cache(cache_dir, use_cache=True)
+                file_map = {"a.py": {"hash": "1"}}
+                llm_cache.update({"a": "one", "b": "two", "c": "three"})
+
+                with patch.object(cache, "save_llm_cache", wraps=cache.save_llm_cache) as save_llm:
+                    save_cache_snapshot(cache, file_map, index_data, llm_cache, use_cache=True)
+                    self.assertEqual(save_llm.call_count, 1)
+                    self.assertEqual(cache.load_llm_cache(), {"b": "two", "c": "three"})
+
+                    # Same unpruned dict -> pruned state is unchanged -> skip rewrite
+                    save_cache_snapshot(cache, file_map, index_data, llm_cache, use_cache=True)
+                    self.assertEqual(save_llm.call_count, 1)
+
+                    # Adding a new entry changes pruned state -> triggers rewrite
+                    llm_cache["d"] = "four"
+                    save_cache_snapshot(cache, file_map, index_data, llm_cache, use_cache=True)
+                    self.assertEqual(save_llm.call_count, 2)
+                    self.assertEqual(cache.load_llm_cache(), {"c": "three", "d": "four"})
 
 
 if __name__ == "__main__":

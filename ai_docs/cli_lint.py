@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import List, Optional, Set
 
 from .cache import CacheManager
+from .cli_common import resolve_output, resolve_threads
 from .generator_cache import build_file_map
 from .scanner import scan_source
 from .utils import is_url
@@ -30,15 +31,21 @@ def run_lint(args: argparse.Namespace) -> int:
 
     include: Optional[Set[str]] = set(args.include) if args.include else None
     exclude: Optional[Set[str]] = set(args.exclude) if args.exclude else None
+    threads = resolve_threads(args.threads)
 
     scan_result = scan_source(
         args.source,
         include=include,
         exclude=exclude,
         max_size=args.max_size,
-        workers=max(1, args.threads or 1),
+        workers=threads,
     )
-    cache_dir = scan_result.root / args.cache_dir
+    output_root = resolve_output(
+        args.source,
+        getattr(args, "output", None),
+        scan_result.repo_name,
+    )
+    cache_dir = output_root / args.cache_dir
     if not (cache_dir / "index.json").exists():
         print(
             f"[ai-docs lint] index not found: {cache_dir / 'index.json'}. "

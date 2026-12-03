@@ -9,16 +9,19 @@ Uses `watchdog` (optional dependency). Pattern:
 from __future__ import annotations
 
 import argparse
-import shutil
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
-from .cli_common import close_llm, prepare_run_context
+import pathspec
+
+from .cli_common import prepare_run_context, run_generate_docs
+from .domain_rules import PRUNABLE_DIR_NAMES
 from .generator import generate_docs
-from .utils import is_url
+from .scanner import _load_ignore_specs
+from .utils import is_url, to_posix
 
 
 _GENERATED_OUTPUT_FILES = {"mkdocs.yml"}
@@ -32,6 +35,7 @@ def should_watch_path(
     output_root: Path,
     cache_dir: Path,
     ignore_readme: bool = False,
+    ignore_specs: Optional[Sequence[pathspec.PathSpec]] = None,
 ) -> bool:
     """Return True when a filesystem event should trigger documentation regen."""
     path = Path(path).expanduser().resolve()
@@ -49,6 +53,13 @@ def should_watch_path(
 
     source_parts = source_rel.parts
     if any(part.startswith(".") and part not in _ALLOWED_HIDDEN_DIRS for part in source_parts[:-1]):
+        return False
+    if any(part in PRUNABLE_DIR_NAMES for part in source_parts[:-1]):
+        return False
+
+    specs = _load_ignore_specs(source_root) if ignore_specs is None else ignore_specs
+    rel_posix = to_posix(source_rel)
+    if any(spec.match_file(rel_posix) for spec in specs):
         return False
 
     try:
@@ -68,28 +79,53 @@ def should_watch_path(
     return True
 
 
+def _should_trigger_event(
+    event,
+    source_root: Path,
+    output_root: Path,
+    cache_dir: Path,
+    ignore_readme: bool = False,
+    ignore_specs: Optional[Sequence[pathspec.PathSpec]] = None,
+) -> bool:
+    if getattr(event, "is_directory", False):
+        return False
+    candidate_paths = []
+    src_path = getattr(event, "src_path", None)
+    if src_path:
+        candidate_paths.append(src_path)
+    dest_path = getattr(event, "dest_path", None)
+    if dest_path:
+        candidate_paths.append(dest_path)
+    return any(
+        should_watch_path(
+            Path(candidate).resolve(),
+            source_root,
+            output_root,
+            cache_dir,
+            ignore_readme=ignore_readme,
+            ignore_specs=ignore_specs,
+        )
+        for candidate in candidate_paths
+    )
+
+
 def _regen(args: argparse.Namespace) -> None:
     context = prepare_run_context(args)
-    llm = context.llm
-    try:
-        generate_docs(
-            files=context.scan_result.files,
-            output_root=context.output_root,
-            cache_dir=context.output_root / args.cache_dir,
-            llm=llm,
-            language=args.language,
-            write_readme_flag=args.readme or not args.mkdocs,
-            write_mkdocs=args.mkdocs or not args.readme,
-            use_cache=not args.no_cache,
-            threads=context.threads,
-            local_site=context.local_site,
-            force=False,
-            generation_config=context.generation_config,
-        )
-    finally:
-        close_llm(llm)
-        if is_url(args.source):
-            shutil.rmtree(context.scan_result.root, ignore_errors=True)
+    run_generate_docs(
+        generate_fn=generate_docs,
+        files=context.scan_result.files,
+        output_root=context.output_root,
+        cache_dir=context.output_root / args.cache_dir,
+        llm=context.llm,
+        language=args.language,
+        write_readme_flag=args.readme or not args.mkdocs,
+        write_mkdocs=args.mkdocs or not args.readme,
+        use_cache=not args.no_cache,
+        threads=context.threads,
+        local_site=context.local_site,
+        force=False,
+        generation_config=context.generation_config,
+    )
 
 
 class _Debouncer:
@@ -170,13 +206,27 @@ def run_watch(args: argparse.Namespace) -> int:
         print(f"[ai-docs watch] regen done in {time.monotonic() - start:.1f}s")
 
     debouncer = _Debouncer(args.debounce, _do_regen)
+    ignore_specs = _load_ignore_specs(root)
 
     class _Handler(FileSystemEventHandler):
         def on_any_event(self, event):  # noqa: D401
+            nonlocal ignore_specs
             if event.is_directory:
                 return
-            path = Path(event.src_path).resolve()
-            if not should_watch_path(path, root, output_root, cache_dir, ignore_readme=ignore_readme):
+            for candidate in (getattr(event, "src_path", None), getattr(event, "dest_path", None)):
+                if candidate:
+                    candidate_path = Path(candidate).resolve()
+                    if candidate_path.parent == root and candidate_path.name in {".gitignore", ".build_ignore"}:
+                        ignore_specs = _load_ignore_specs(root)
+                        break
+            if not _should_trigger_event(
+                event,
+                root,
+                output_root,
+                cache_dir,
+                ignore_readme=ignore_readme,
+                ignore_specs=ignore_specs,
+            ):
                 return
             debouncer.bump()
 
