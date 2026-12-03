@@ -160,16 +160,34 @@ def _require_tagged_block(text: str, tag: str) -> str:
     return value
 
 
+def _build_summary_messages(
+    prompt: str,
+    content: str,
+    embed_prompt_in_user: bool = False,
+) -> List[Dict[str, str]]:
+    if embed_prompt_in_user:
+        user_content = (
+            f"{prompt}\n\n"
+            "Ниже приведено полное содержимое файла. Даже если файл короткий или не содержит "
+            "функций и классов, обязательно опиши его назначение и строго соблюдай требуемые XML-теги:\n"
+            f"<file_content>\n{content}\n</file_content>"
+        )
+    else:
+        user_content = content
+    return [
+        {"role": "system", "content": prompt},
+        {"role": "user", "content": user_content},
+    ]
+
+
 async def _request_summary(
     prompt: str,
     content: str,
     llm_client,
     llm_cache: Dict[str, str],
+    embed_prompt_in_user: bool = False,
 ) -> str:
-    messages = [
-        {"role": "system", "content": prompt},
-        {"role": "user", "content": content},
-    ]
+    messages = _build_summary_messages(prompt, content, embed_prompt_in_user=embed_prompt_in_user)
     return _strip_fenced_markdown((await llm_client.chat(messages, cache=llm_cache)).strip())
 
 
@@ -181,13 +199,23 @@ async def _summarize_chunks(
     llm_cache: Dict[str, str],
     model: str,
     max_tokens: int,
+    embed_prompt_in_user: bool = False,
 ) -> str:
     chunks = chunk_text(content, model=model, max_tokens=max_tokens)
     if not chunks:
         return ""
 
     partials = await asyncio.gather(
-        *(_request_summary(prompt, chunk, llm_client, llm_cache) for chunk in chunks)
+        *(
+            _request_summary(
+                prompt,
+                chunk,
+                llm_client,
+                llm_cache,
+                embed_prompt_in_user=embed_prompt_in_user,
+            )
+            for chunk in chunks
+        )
     )
     partials = [item for item in partials if item]
     if not partials:
@@ -195,7 +223,13 @@ async def _summarize_chunks(
     if len(partials) == 1:
         return partials[0]
     combined = "\n\n".join(partials)
-    return await _request_summary(combine_prompt, combined, llm_client, llm_cache)
+    return await _request_summary(
+        combine_prompt,
+        combined,
+        llm_client,
+        llm_cache,
+        embed_prompt_in_user=embed_prompt_in_user,
+    )
 
 
 def _summary_chunk_tokens(llm_client) -> int:
@@ -203,6 +237,26 @@ def _summary_chunk_tokens(llm_client) -> int:
     max_response_tokens = int(getattr(llm_client, "max_tokens", 1200))
     budget = context_limit - max_response_tokens - 200
     return max(MIN_SUMMARY_CHUNK_TOKENS, min(MAX_SUMMARY_CHUNK_TOKENS, budget))
+
+
+async def _evict_single_chunk_cache(
+    content: str,
+    prompt: str,
+    llm_client,
+    llm_cache: Optional[Dict[str, str]],
+    model: str,
+    max_tokens: int,
+    embed_prompt_in_user: bool,
+) -> None:
+    evict = getattr(llm_client, "evict_cache", None)
+    if not callable(evict) or llm_cache is None:
+        return
+    chunks = chunk_text(content, model=model, max_tokens=max_tokens)
+    if len(chunks) == 1:
+        await evict(
+            _build_summary_messages(prompt, chunks[0], embed_prompt_in_user=embed_prompt_in_user),
+            llm_cache,
+        )
 
 
 async def _summarize_structured_chunks(
@@ -214,6 +268,7 @@ async def _summarize_structured_chunks(
     llm_cache: Dict[str, str],
     model: str,
 ) -> Tuple[str, str]:
+    max_tokens = _summary_chunk_tokens(llm_client)
     response = await _summarize_chunks(
         content,
         prompt,
@@ -221,10 +276,32 @@ async def _summarize_structured_chunks(
         llm_client,
         llm_cache,
         model,
-        _summary_chunk_tokens(llm_client),
+        max_tokens,
     )
-    overview_summary = _require_tagged_block(response, OVERVIEW_TAG)
-    detailed_summary = _require_tagged_block(response, detail_tag)
+    overview_summary = _extract_tagged_block(response, OVERVIEW_TAG)
+    detailed_summary = _extract_tagged_block(response, detail_tag)
+    if not overview_summary or not detailed_summary:
+        await _evict_single_chunk_cache(
+            content, prompt, llm_client, llm_cache, model, max_tokens, embed_prompt_in_user=False
+        )
+        response = await _summarize_chunks(
+            content,
+            prompt,
+            combine_prompt,
+            llm_client,
+            llm_cache,
+            model,
+            max_tokens,
+            embed_prompt_in_user=True,
+        )
+        overview_summary = _extract_tagged_block(response, OVERVIEW_TAG)
+        detailed_summary = _extract_tagged_block(response, detail_tag)
+        if not overview_summary or not detailed_summary:
+            await _evict_single_chunk_cache(
+                content, prompt, llm_client, llm_cache, model, max_tokens, embed_prompt_in_user=True
+            )
+            overview_summary = _require_tagged_block(response, OVERVIEW_TAG)
+            detailed_summary = _require_tagged_block(response, detail_tag)
     return overview_summary, detailed_summary
 
 

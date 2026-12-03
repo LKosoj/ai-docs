@@ -89,6 +89,23 @@ class LLMClient:
     def _cache_key(self, payload: Dict) -> str:
         return sha256_text(json.dumps(payload, sort_keys=True))
 
+    async def evict_cache(
+        self,
+        messages: List[Dict[str, str]],
+        cache: Optional[Dict[str, str]],
+    ) -> None:
+        if cache is None:
+            return
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        }
+        key = self._cache_key(payload)
+        async with self._cache_lock:
+            cache.pop(key, None)
+
     def _validate_content(self, response) -> str:
         choices = getattr(response, "choices", None)
         if not choices:

@@ -235,7 +235,10 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("This file belongs to infrastructure: docker", system_prompt)
 
     def test_missing_module_summary_tag_fails_explicitly(self):
-        llm = FakeLLM(["<overview_summary>Short intro.</overview_summary>"])
+        llm = FakeLLM([
+            "<overview_summary>Short intro.</overview_summary>",
+            "<overview_summary>Short intro.</overview_summary>",
+        ])
 
         with self.assertRaises(RuntimeError) as raised:
             asyncio.run(
@@ -251,9 +254,14 @@ class SummaryTests(unittest.TestCase):
             )
 
         self.assertIn("module_summary", str(raised.exception))
+        self.assertEqual(len(llm.calls), 2)
+        self.assertIn("<module_summary>", llm.calls[1][1]["content"])
 
     def test_missing_config_summary_tag_fails_explicitly(self):
-        llm = FakeLLM(["<overview_summary>Short intro.</overview_summary>"])
+        llm = FakeLLM([
+            "<overview_summary>Short intro.</overview_summary>",
+            "<overview_summary>Short intro.</overview_summary>",
+        ])
 
         with self.assertRaises(RuntimeError) as raised:
             asyncio.run(
@@ -269,6 +277,30 @@ class SummaryTests(unittest.TestCase):
             )
 
         self.assertIn("config_summary", str(raised.exception))
+        self.assertEqual(len(llm.calls), 2)
+        self.assertIn("<config_summary>", llm.calls[1][1]["content"])
+
+    def test_missing_tags_retries_with_prompt_in_user_message_and_succeeds(self):
+        llm = FakeLLM([
+            "You pasted a file with no question.",
+            "<overview_summary>Short intro.</overview_summary><module_summary>Module doc.\n\nfn()\nDoes work.</module_summary>",
+        ])
+        outputs = asyncio.run(
+            summarize_file_outputs(
+                "def fn(): pass",
+                "code",
+                [],
+                llm,
+                {},
+                llm.model,
+                include_module_summary=True,
+            )
+        )
+        self.assertEqual(outputs["summary"], "Short intro.")
+        self.assertIn("fn()", outputs["module_summary"])
+        self.assertEqual(len(llm.calls), 2)
+        self.assertIn("<overview_summary>", llm.calls[1][1]["content"])
+        self.assertIn("def fn(): pass", llm.calls[1][1]["content"])
 
     def test_summary_text_is_memoized_in_meta(self):
         with tempfile.TemporaryDirectory() as tmp:
