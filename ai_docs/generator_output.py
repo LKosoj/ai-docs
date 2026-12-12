@@ -2,16 +2,19 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List
 
 from .generator_shared import DOMAIN_TITLES, SECTION_TITLES, NavItem, build_docs_index, get_section_titles
-from .mkdocs import build_mkdocs_yaml, write_docs_files
+from .mkdocs import GENERATED_CONFIG_HEADER, build_mkdocs_yaml, write_docs_files
 
 
 def add_mermaid_asset(docs_files: Dict[str, str]) -> None:
+    offline_asset = Path(__file__).parent / "assets" / "iframe-worker.js"
+    docs_files["js/iframe-worker.js"] = offline_asset.read_text(encoding="utf-8")
     mermaid_asset = Path(__file__).parent / "assets" / "mermaid.min.js"
     if mermaid_asset.exists():
         docs_files["js/mermaid.min.js"] = mermaid_asset.read_text(encoding="utf-8")
@@ -105,18 +108,25 @@ def build_mkdocs(
         local_site=local_site,
         language=language,
     )
-    (output_root / "mkdocs.yml").write_text(mkdocs_yaml, encoding="utf-8")
-
-    # Always run MkDocs via the same interpreter as ai-docs.
-    #
-    # Rationale: calling an arbitrary `mkdocs` binary from PATH can pick up a different
-    # Python environment where plugins (e.g. mkdocs-mermaid2-plugin -> `mermaid2`) are missing,
-    # causing errors like "No module named 'mermaid2'".
-    cmd = [sys.executable, "-m", "mkdocs", "build", "-f", "mkdocs.yml"]
+    config_path = output_root / "mkdocs.yml"
+    temporary_config = None
     try:
-        subprocess.check_call(cmd, cwd=output_root)
-    except subprocess.CalledProcessError as exc:
-        raise RuntimeError(f"mkdocs build failed with exit code {exc.returncode}") from exc
+        if config_path.exists() and not config_path.read_text(encoding="utf-8").startswith(GENERATED_CONFIG_HEADER):
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".tmp", prefix=".ai-docs-mkdocs-", dir=output_root, delete=False) as config:
+                temporary_config = Path(config.name)
+                config.write(mkdocs_yaml)
+            config_path = temporary_config
+        else:
+            config_path.write_text(mkdocs_yaml, encoding="utf-8")
+
+        cmd = [sys.executable, "-m", "mkdocs", "build", "-f", config_path.name]
+        try:
+            subprocess.check_call(cmd, cwd=output_root)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"mkdocs build failed with exit code {exc.returncode}") from exc
+    finally:
+        if temporary_config is not None:
+            temporary_config.unlink()
     _postprocess_mermaid_html(output_root / "ai_docs_site")
 
 

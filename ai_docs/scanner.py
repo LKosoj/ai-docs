@@ -1,10 +1,12 @@
+from __future__ import annotations
+
 import os
 import shutil
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import pathspec
 
@@ -42,7 +44,7 @@ class ScanScope:
         self,
         include_spec: Optional[pathspec.PathSpec],
         exclude_spec: Optional[pathspec.PathSpec],
-        ignore_specs: Sequence[pathspec.PathSpec],
+        ignore_specs: IgnoreSpecs,
     ):
         self.include_spec = include_spec
         self.exclude_spec = exclude_spec
@@ -85,15 +87,55 @@ def _compile_pathspec(patterns: Optional[Set[str]]) -> Optional[pathspec.PathSpe
     return pathspec.PathSpec.from_lines("gitignore", sorted(patterns))
 
 
-def _load_ignore_specs(root: Path) -> List[pathspec.PathSpec]:
-    specs: List[pathspec.PathSpec] = []
-    for name in (".gitignore", ".build_ignore"):
-        ignore_file = root / name
-        if not ignore_file.exists():
-            continue
-        patterns = ignore_file.read_text(encoding="utf-8", errors="ignore").splitlines()
-        specs.append(pathspec.PathSpec.from_lines("gitignore", patterns))
-    return specs
+class IgnoreSpecs:
+    def __init__(self, root: Path):
+        self.root = root
+        self.cache = {}
+
+    def for_path(self, rel_path: str):
+        parent = Path(rel_path).parent
+        directories = [Path(".")]
+        if str(parent) != ".":
+            directories.extend(Path(*parent.parts[:i]) for i in range(1, len(parent.parts) + 1))
+        for directory in directories:
+            if directory not in self.cache:
+                self.cache[directory] = []
+                names = (".gitignore", ".build_ignore") if directory == Path(".") else (".gitignore",)
+                for name in names:
+                    file = self.root / directory / name
+                    if file.exists():
+                        patterns = file.read_text(encoding="utf-8", errors="ignore").splitlines()
+                        self.cache[directory].append((name, pathspec.PathSpec.from_lines("gitignore", patterns)))
+            for name, spec in self.cache[directory]:
+                yield directory, name, spec
+
+
+def _load_ignore_specs(root: Path) -> IgnoreSpecs:
+    return IgnoreSpecs(root)
+
+
+def _ignored(rel_path: str, specs: IgnoreSpecs) -> bool:
+    parts = Path(rel_path).parts
+    for length in range(1, len(parts) + 1):
+        is_directory = length < len(parts) or rel_path.endswith("/")
+        current = Path(*parts[:length]).as_posix() + ("/" if is_directory else "")
+        ignored = False
+        build_ignored = False
+        for directory, name, spec in specs.for_path(current.rstrip("/")):
+            local = Path(current.rstrip("/")).relative_to(directory).as_posix()
+            if is_directory:
+                local += "/"
+            for pattern in spec.patterns:
+                # A trailing /** matches the directory's contents, not the directory itself.
+                match_path = local.rstrip("/") if is_directory and pattern.pattern.rstrip().endswith("/**") else local
+                if pattern.include is not None and pattern.match_file(match_path):
+                    if name == ".build_ignore":
+                        build_ignored = pattern.include
+                    else:
+                        ignored = pattern.include
+        if ignored or build_ignored:
+            return True
+    return False
 
 
 def _matches_any_spec(rel_path: str, specs: Optional[pathspec.PathSpec]) -> bool:
@@ -104,11 +146,13 @@ def _should_include(
     rel_path: str,
     include_spec: Optional[pathspec.PathSpec],
     exclude_spec: Optional[pathspec.PathSpec],
-    ignore_specs: Sequence[pathspec.PathSpec],
+    ignore_specs: IgnoreSpecs,
 ) -> bool:
-    for spec in ignore_specs:
-        if spec.match_file(rel_path):
-            return False
+    if _ignored(rel_path, ignore_specs):
+        return False
+    name = Path(rel_path).name.lower()
+    if (name == ".env" or name.endswith(".env") or name.startswith(".env.")) and not name.endswith((".example", ".sample", ".template")):
+        return False
     if _matches_any_spec(rel_path, exclude_spec):
         return False
     if not include_spec:
@@ -123,7 +167,7 @@ def _has_negation_patterns(spec: Optional[pathspec.PathSpec]) -> bool:
 def _should_prune_dir(
     rel_dir: str,
     exclude_spec: Optional[pathspec.PathSpec],
-    ignore_specs: Sequence[pathspec.PathSpec],
+    ignore_specs: IgnoreSpecs,
 ) -> bool:
     dir_name = rel_dir.rsplit("/", 1)[-1]
     if dir_name in PRUNABLE_DIR_NAMES:
@@ -133,14 +177,13 @@ def _should_prune_dir(
     rel_dir_slash = rel_dir if rel_dir.endswith("/") else f"{rel_dir}/"
     if exclude_spec and not _has_negation_patterns(exclude_spec) and exclude_spec.match_file(rel_dir_slash):
         return True
-    for spec in ignore_specs:
-        if not _has_negation_patterns(spec) and spec.match_file(rel_dir_slash):
-            return True
+    if _ignored(rel_dir_slash, ignore_specs):
+        return True
     return False
 
 
-def _load_file_record(task: Tuple[str, str, int]) -> Optional[Dict]:
-    abs_path_str, rel_path_str, max_size = task
+def _load_file_record(task: Tuple[str, str, int, Dict[str, object]]) -> Optional[Dict]:
+    abs_path_str, rel_path_str, max_size, extension_config = task
     abs_path = Path(abs_path_str)
 
     try:
@@ -163,9 +206,14 @@ def _load_file_record(task: Tuple[str, str, int]) -> Optional[Dict]:
 
     content_snippet = content[:4000]
     rel_path = Path(rel_path_str)
-    file_type = classify_type(rel_path)
+    file_type = classify_type(rel_path, extension_config)
     domains = detect_domains(rel_path, content_snippet)
-    if file_type not in {"ci", "code"} and is_infra(domains):
+    suffix = rel_path.suffix.lower()
+    custom_type = (
+        (file_type == "docs" and suffix not in DOC_EXTENSION_DESCRIPTIONS)
+        or (file_type == "config" and suffix not in CONFIG_EXTENSION_DESCRIPTIONS)
+    )
+    if not custom_type and file_type not in {"ci", "code"} and is_infra(domains):
         file_type = "infra"
 
     record = {
@@ -188,11 +236,12 @@ def _scan_directory(
     exclude_spec: Optional[pathspec.PathSpec],
     max_size: int,
     workers: int,
-    ignore_specs: Optional[Sequence[pathspec.PathSpec]] = None,
+    ignore_specs: Optional[IgnoreSpecs] = None,
 ) -> List[Dict]:
     files: List[Dict] = []
     effective_ignore_specs = _load_ignore_specs(root) if ignore_specs is None else ignore_specs
-    tasks: List[Tuple[str, str, int]] = []
+    tasks = []
+    extension_config = _load_extension_config(root)
 
     for dirpath, dirnames, filenames in os.walk(root):
         current_dir = Path(dirpath)
@@ -210,7 +259,7 @@ def _scan_directory(
             rel_path_str = to_posix(abs_path.relative_to(root))
             if not _should_include(rel_path_str, include_spec, exclude_spec, effective_ignore_specs):
                 continue
-            tasks.append((str(abs_path), rel_path_str, max_size))
+            tasks.append((str(abs_path), rel_path_str, max_size, extension_config))
 
     if workers > 1 and len(tasks) >= PARALLEL_LOAD_THRESHOLD:
         with ThreadPoolExecutor(max_workers=workers) as executor:

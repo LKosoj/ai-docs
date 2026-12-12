@@ -509,3 +509,32 @@ class RunGenerateDocsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_general_help_aliases_and_readme_help(capsys):
+    for args in (["help"], ["--help"], ["-h"], ["watch", "--help"], ["pr-diff", "--help"]):
+        with unittest.TestCase().assertRaises(SystemExit) as result:
+            parse_args(args)
+        assert result.exception.code == 0
+        output = " ".join(capsys.readouterr().out.split())
+        if len(args) == 1:
+            assert "{gen,lint,watch,pr-diff}" in output
+        else:
+            assert "ai-docs gen --readme --force" in output
+
+
+def test_missing_source_has_clear_error_in_quiet_mode(tmp_path, capsys):
+    for quiet in ([], ["--quiet"]):
+        assert main(["gen", "--source", str(tmp_path / "missing"), *quiet]) == 2
+        error = capsys.readouterr().err
+        assert "file not found" in error
+        assert "Check the file path" in error
+        assert "Traceback" not in error
+
+
+def test_late_missing_file_does_not_claim_scan_failure(capsys):
+    with patch("ai_docs.cli._run_gen", side_effect=FileNotFoundError("missing template")):
+        assert main(["gen", "--source", "."]) == 2
+    error = capsys.readouterr().err
+    assert "missing template" in error
+    assert "source scan failed" not in error

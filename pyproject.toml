@@ -17,6 +17,7 @@ dependencies = [
   "tomli>=2.0.0",
   "python-dotenv>=1.0.0",
   "mkdocs>=1.5.0",
+  "mkdocs-material>=9.0",
   "mkdocs-mermaid2-plugin>=1.0.0",
   "pymdown-extensions>=10.0",
 ]
@@ -37,4 +38,4 @@ exclude = ["ai_docs.assets"]
 namespaces = false
 
 [tool.setuptools.package-data]
-ai_docs = ["assets/mermaid.min.js"]
+ai_docs = ["assets/mermaid.min.js", "assets/iframe-worker.js"]

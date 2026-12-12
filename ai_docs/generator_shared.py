@@ -1,4 +1,5 @@
 import json
+from urllib.parse import quote
 from pathlib import Path
 from typing import Dict, List, Set, Tuple, Union
 
@@ -235,7 +236,8 @@ def _format_config_toc_line(item: NavItem) -> str:
     href = nav_item_doc_path(item)
     if href.startswith("configs/"):
         href = href[len("configs/") :]
-    return f"- [{nav_item_label_path(item)}]({href})"
+    label = nav_item_label_path(item).replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    return f"- [{label}]({quote(href, safe='/')})"
 
 
 def _sort_nav_items(items: List[NavItem]) -> List[NavItem]:

@@ -446,3 +446,192 @@ class GenerateDocsApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_readme_only_uses_context_and_preserves_site_index(tmp_path):
+    cache = tmp_path / ".cache"
+    cache.mkdir()
+    index = cache / "index.json"
+    index.write_text('{"files": {"old.py": {"hash": "old"}}}', encoding="utf-8")
+    before = index.read_text()
+    with patch("ai_docs.generator.build_sections", new_callable=AsyncMock) as sections, \
+         patch("ai_docs.generator.build_hierarchical_context", new_callable=AsyncMock, return_value="context") as context, \
+         patch("ai_docs.generator.generate_readme", new_callable=AsyncMock, return_value="readme"):
+        asyncio.run(generate_docs_async([], tmp_path, cache, FakeLLM(), "ru", True, False))
+    sections.assert_not_awaited()
+    context.assert_awaited_once()
+    assert (tmp_path / "README.md").read_text() == "readme\n"
+    assert index.read_text() == before
+    assert not (tmp_path / ".ai-docs").exists()
+
+
+def test_failed_sections_does_not_save_success_index(tmp_path):
+    cache = tmp_path / ".cache"
+    with patch("ai_docs.generator.build_sections", new_callable=AsyncMock, side_effect=ValueError("failed")):
+        with unittest.TestCase().assertRaises(GenerationError):
+            asyncio.run(generate_docs_async([], tmp_path, cache, FakeLLM(), "ru", False, True))
+    assert not (cache / "index.json").exists()
+
+
+def test_existing_readme_skips_request(tmp_path):
+    (tmp_path / "README.md").write_text("existing")
+    with patch("ai_docs.generator.generate_readme", new_callable=AsyncMock) as generate:
+        asyncio.run(generate_docs_async([], tmp_path, tmp_path / ".cache", FakeLLM(), "ru", True, False))
+    generate.assert_not_awaited()
+
+
+def test_repeated_mask_preserves_unchanged_summaries(tmp_path):
+    import json
+
+    cache = tmp_path / ".cache"
+    cache.mkdir()
+    summary = tmp_path / "summary.md"
+    module = tmp_path / "module.md"
+    summary.write_text("summary")
+    module.write_text("module")
+    source = _source_file()
+    (cache / "index.json").write_text(json.dumps({"files": {source["path"]: {
+        "hash": source["hash"], "type": "code", "summary_path": str(summary),
+        "module_summary_path": str(module),
+    }}}))
+    sections = AsyncMock(return_value=({}, {}, {}, [], [], {}, [], ""))
+    with patch("ai_docs.generator.build_sections", sections), \
+         patch("ai_docs.generator.write_docs"), patch("ai_docs.generator.build_mkdocs"):
+        asyncio.run(generate_docs_async([source], tmp_path, cache, FakeLLM(), "ru", False, True,
+                                        changed_paths={source["path"]}))
+    assert sections.call_args.args[0][source["path"]]["module_summary_path"] == str(module)
+    assert summary.exists() and module.exists()
+
+
+def test_created_readme_is_in_first_baseline(tmp_path):
+    from ai_docs.cli_lint import _collect_stale
+    from ai_docs.scanner import scan_source
+
+    cache = tmp_path / ".ai_docs_cache"
+    config = GenerationConfig(generated_readme_in_scope=True)
+    with patch("ai_docs.generator.generate_readme", new_callable=AsyncMock, return_value="readme"):
+        asyncio.run(generate_docs_async([], tmp_path, cache, FakeLLM(), "ru", True, False,
+                                        generation_config=config))
+    files = scan_source(str(tmp_path)).files
+    assert _collect_stale(cache, files) == []
+
+
+def test_success_report_for_custom_client_omits_request_count(tmp_path, capsys):
+    with patch("ai_docs.generator.generate_readme", new_callable=AsyncMock, return_value="readme"):
+        asyncio.run(generate_docs_async([], tmp_path, tmp_path / ".cache", FakeLLM(), "ru", True, False))
+    output = capsys.readouterr().out
+    assert "reused summaries: 0" in output
+    assert "LLM requests:" not in output
+    assert str(tmp_path / "README.md") in output
+
+
+def test_readme_only_updates_only_readme_in_site_baseline(tmp_path):
+    import json
+
+    cache = tmp_path / ".ai_docs_cache"
+    cache.mkdir()
+    index = cache / "index.json"
+    index.write_text(json.dumps({"site_generated": True, "language": "ru", "files": {
+        "old.py": {"hash": "old", "type": "code"},
+    }}))
+    config = GenerationConfig(generated_readme_in_scope=True)
+    with patch("ai_docs.generator.generate_readme", new_callable=AsyncMock, return_value="readme"):
+        asyncio.run(generate_docs_async([], tmp_path, cache, FakeLLM(), "ru", True, False,
+                                        generation_config=config))
+    result = json.loads(index.read_text())
+    assert result["files"]["old.py"]["hash"] == "old"
+    assert "README.md" in result["files"]
+    assert result["site_generated"] is True
+
+
+def test_llm_cache_failure_does_not_save_index(tmp_path):
+    with patch("ai_docs.cache.CacheManager.save_llm_cache", side_effect=OSError("failed")), \
+         patch("ai_docs.generator.build_sections", new_callable=AsyncMock,
+               return_value=({}, {}, {}, [], [], {}, [], "")), \
+         patch("ai_docs.generator.write_docs"), patch("ai_docs.generator.build_mkdocs"):
+        with unittest.TestCase().assertRaises(OSError):
+            asyncio.run(generate_docs_async([], tmp_path, tmp_path / ".cache", FakeLLM(), "ru", False, True))
+    assert not (tmp_path / ".cache" / "index.json").exists()
+
+
+def test_failed_sections_preserves_completed_llm_responses(tmp_path):
+    import json
+
+    async def fail_sections(*args, **kwargs):
+        args[6]['section-response'] = 'completed'
+        raise ValueError('section failed')
+
+    cache = tmp_path / '.cache'
+    with patch('ai_docs.generator.build_sections', fail_sections):
+        with unittest.TestCase().assertRaises(GenerationError):
+            asyncio.run(generate_docs_async([], tmp_path, cache, FakeLLM(), 'ru', False, True))
+    assert json.loads((cache / 'llm_cache.json').read_text())['section-response'] == 'completed'
+    assert not (cache / 'index.json').exists()
+
+
+def test_failed_site_preserves_completed_section_responses(tmp_path):
+    import json
+
+    async def sections(*args, **kwargs):
+        args[6]['section-response'] = 'completed'
+        return {}, {}, {}, [], [], {}, [], ''
+
+    cache = tmp_path / '.cache'
+    with patch('ai_docs.generator.build_sections', sections), patch('ai_docs.generator.write_docs'), \
+         patch('ai_docs.generator.build_mkdocs', side_effect=ValueError('site failed')):
+        with unittest.TestCase().assertRaises(GenerationError):
+            asyncio.run(generate_docs_async([], tmp_path, cache, FakeLLM(), 'ru', False, True))
+    assert json.loads((cache / 'llm_cache.json').read_text())['section-response'] == 'completed'
+    assert not (cache / 'index.json').exists()
+
+
+def test_masked_cleanup_preserves_summaries_in_saved_index(tmp_path):
+    import json
+
+    cache = tmp_path / '.cache'
+    folder = cache / 'intermediate' / 'files'
+    folder.mkdir(parents=True)
+    summary = folder / 'old.md'
+    summary.write_text('old')
+    (cache / 'index.json').write_text(json.dumps({'files': {
+        'old.py': {'hash': 'old', 'type': 'docs', 'summary_path': str(summary)},
+    }}))
+    with patch('ai_docs.generator.build_sections', new_callable=AsyncMock,
+               return_value=({}, {}, {}, [], [], {}, [], '')), \
+         patch('ai_docs.generator.write_docs'), patch('ai_docs.generator.build_mkdocs'):
+        asyncio.run(generate_docs_async([], tmp_path, cache, FakeLLM(), 'ru', False, True,
+                                        changed_paths={'another.py'}))
+    assert 'old.py' in json.loads((cache / 'index.json').read_text())['files']
+    assert summary.exists()
+
+
+def test_readme_only_cleans_old_summaries_without_site_and_keeps_site_summaries(tmp_path):
+    import json
+
+    for has_site in (False, True):
+        root = tmp_path / str(has_site)
+        folder = root / '.cache' / 'intermediate' / 'files'
+        folder.mkdir(parents=True)
+        summary = folder / 'old.md'
+        summary.write_text('old')
+        (root / '.cache' / 'index.json').write_text(json.dumps({'site_generated': has_site, 'files': {
+            'old.py': {'hash': 'old', 'type': 'docs', 'summary_path': str(summary)},
+        }}))
+        with patch('ai_docs.generator.generate_readme', new_callable=AsyncMock, return_value='readme'):
+            asyncio.run(generate_docs_async([], root, root / '.cache', FakeLLM(), 'ru', True, False))
+        assert summary.exists() is has_site
+
+
+def test_error_saving_file_summary_keeps_completed_model_responses(tmp_path):
+    import json
+
+    async def fail_summary(*args, **kwargs):
+        args[4]["saved"] = "previous response"
+        raise ValueError("later request failed")
+
+    cache = tmp_path / ".cache"
+    with patch("ai_docs.generator_summarize.summarize_file_outputs", fail_summary):
+        with unittest.TestCase().assertRaises(GenerationError):
+            asyncio.run(generate_docs_async([_source_file()], tmp_path, cache, FakeLLM(), "ru", False, True))
+    assert json.loads((cache / "llm_cache.json").read_text())["saved"] == "previous response"
+    assert not (cache / "index.json").exists()

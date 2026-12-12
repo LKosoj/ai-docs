@@ -9,7 +9,7 @@ from .generation_config import GenerationConfig, parse_section_list
 from .generator import generate_docs, generate_docs_async
 from .llm import from_env
 from .prompts import PromptStore, load_prompt_overrides
-from .scanner import ScanResult, scan_source
+from .scanner import ScanResult, build_scan_scope, scan_source
 from .site_config import load_source_url
 
 
@@ -117,6 +117,11 @@ def prepare_run_context(
         announce=announce_config,
     )
     output_root = resolve_output(args.source, args.output, scan_result.repo_name)
+    generation_config.generated_readme_in_scope = (
+        output_root.resolve() == scan_result.root.resolve()
+        and build_scan_scope(scan_result.root, include=include, exclude=exclude).includes("README.md")
+    )
+    generation_config.generated_readme_max_size = args.max_size
     output_root.mkdir(parents=True, exist_ok=True)
     llm = create_llm(threads)
 

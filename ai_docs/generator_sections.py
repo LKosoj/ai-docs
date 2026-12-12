@@ -3,6 +3,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
+from urllib.parse import quote
 
 from .changes import format_changes_md
 from .generator_shared import (
@@ -90,7 +91,8 @@ def _format_module_toc_line(item: NavItem) -> str:
     href = nav_item_doc_path(item)
     if href.startswith("modules/"):
         href = href[len("modules/") :]
-    return f"- [{nav_item_label_path(item)}]({href})"
+    label = nav_item_label_path(item).replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    return f"- [{label}]({quote(href, safe='/')})"
 
 
 def _extract_cached_intro(index_path: Path, list_heading: str) -> str:
@@ -148,6 +150,15 @@ async def generate_section(
                 "Внутри блока Mermaid запрещены круглые скобки `(` и `)` в любых строках. "
                 "Для подписей используй квадратные скобки."
             )
+
+    if section_key == "index":
+        prompt += (
+            " First explain the project purpose, then a quick start based only on supplied facts, "
+            "architecture, modules, and configuration, in that order. Do not invent commands."
+            if en else
+            " Сначала опиши назначение проекта, затем быстрый старт только по известным фактам, "
+            "архитектуру, модули и конфигурацию, в этом порядке. Не выдумывай команды."
+        )
 
     messages = [
         {"role": "system", "content": prompt},
@@ -347,9 +358,10 @@ async def _build_domain_contexts(
     llm_cache: Dict[str, str],
     input_budget: int,
     language: str,
+    domains: Set[str],
 ) -> Dict[str, str]:
     domain_summaries: Dict[str, List[str]] = {}
-    for domain in DOMAIN_TITLES.keys():
+    for domain in domains:
         summaries = [
             get_cached_text(m, "summary_path", "summary_text")
             for m in file_map.values()
@@ -623,7 +635,7 @@ async def build_sections(
         for path, meta in file_map.items()
         if meta.get("type") == "code" and not is_test_path(path)
     )
-    if module_count and module_count < regen_all_threshold:
+    if (added or modified or deleted) and module_count and module_count < regen_all_threshold:
         force_sections.add("all")
         print(f"[ai-docs] regen all: module_count={module_count} threshold={regen_all_threshold}")
     force_all = "all" in force_sections or "*" in force_sections
@@ -637,7 +649,12 @@ async def build_sections(
                 return True
         return False
 
-    domain_contexts = await _build_domain_contexts(file_map, llm, llm_cache, input_budget, language)
+    present_domains = {domain for meta in file_map.values() for domain in meta.get("domains", [])
+                       if domain in DOMAIN_TITLES and get_cached_text(meta, "summary_path", "summary_text")}
+    pending_domains = {domain for domain in present_domains
+                       if is_forced(domain, DOMAIN_TITLES[domain], f"domain:{domain}", "domains", "configs")
+                       or not (docs_dir / "configs" / f"{domain}.md").exists()}
+    domain_contexts = await _build_domain_contexts(file_map, llm, llm_cache, input_budget, language, pending_domains)
     test_paths, test_commands = collect_test_info(file_map)
 
     all_summaries = [
@@ -674,6 +691,9 @@ async def build_sections(
                     language,
                     section_key=section_key,
                 )
+            if section_key == "index":
+                changes_label = "Changes" if en else "Изменения"
+                content += f"\n\n[{changes_label}](changes.md)"
             docs_files[out_path] = f"# {title}\n\n{content}\n"
             regenerated_sections.append(title)
 
@@ -725,17 +745,20 @@ async def build_sections(
         submit_section(spec.out_path, spec.title, base_context, section_key=spec.key)
 
     for domain, title in DOMAIN_TITLES.items():
-        if domain not in domain_contexts:
+        if domain not in present_domains:
             continue
         filename = f"{domain}.md"
-        domain_path = docs_dir / "configs" / filename
-        forced = is_forced(domain, title, f"domain:{domain}", "domains", "configs")
-        if forced or not domain_path.exists():
+        if domain in pending_domains:
             submit_section(f"configs/{filename}", title, domain_contexts[domain], section_key=domain)
         configs_written[domain] = filename
 
     if pending_index:
         submit_section("index.md", index_title, base_context, section_key="index")
+    else:
+        index_content = read_text_file(index_path)
+        if "(changes.md)" not in index_content:
+            changes_label = "Changes" if en else "Изменения"
+            docs_files["index.md"] = index_content.rstrip() + f"\n\n[{changes_label}](changes.md)\n"
 
     module_pages, module_nav_paths, modules_task = _build_modules_section(
         file_map=file_map,
@@ -784,7 +807,7 @@ async def build_sections(
     configs_dir = docs_dir / "configs"
     if configs_dir.exists():
         for domain in DOMAIN_TITLES.keys():
-            if domain not in domain_contexts:
+            if domain not in present_domains:
                 stale_path = configs_dir / f"{domain}.md"
                 if stale_path.exists():
                     stale_path.unlink()

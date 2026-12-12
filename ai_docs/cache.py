@@ -118,7 +118,8 @@ class CacheManager:
             if path not in prev:
                 added[path] = meta
                 continue
-            if prev[path].get("hash") != meta.get("hash"):
+            if (prev[path].get("hash") != meta.get("hash")
+                or prev[path].get("type") != meta.get("type")):
                 modified[path] = meta
             else:
                 unchanged[path] = meta

@@ -13,14 +13,13 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Optional, Sequence
-
-import pathspec
+from typing import Optional
 
 from .cli_common import prepare_run_context, run_generate_docs
 from .domain_rules import PRUNABLE_DIR_NAMES
 from .generator import generate_docs
-from .scanner import _load_ignore_specs
+from .config import ConfigError
+from .scanner import ScanScope, build_scan_scope
 from .utils import is_url, to_posix
 
 
@@ -35,7 +34,7 @@ def should_watch_path(
     output_root: Path,
     cache_dir: Path,
     ignore_readme: bool = False,
-    ignore_specs: Optional[Sequence[pathspec.PathSpec]] = None,
+    scope: Optional[ScanScope] = None,
 ) -> bool:
     """Return True when a filesystem event should trigger documentation regen."""
     path = Path(path).expanduser().resolve()
@@ -57,9 +56,8 @@ def should_watch_path(
     if any(part in PRUNABLE_DIR_NAMES for part in source_parts[:-1]):
         return False
 
-    specs = _load_ignore_specs(source_root) if ignore_specs is None else ignore_specs
     rel_posix = to_posix(source_rel)
-    if any(spec.match_file(rel_posix) for spec in specs):
+    if not (scope or build_scan_scope(source_root)).includes(rel_posix):
         return False
 
     try:
@@ -68,7 +66,9 @@ def should_watch_path(
         return True
 
     output_parts = output_rel.parts
-    if len(output_parts) == 1 and output_parts[0] in _GENERATED_OUTPUT_FILES:
+    if len(output_parts) == 1 and (
+        path.name in _GENERATED_OUTPUT_FILES or path.match(".ai-docs-mkdocs-*.tmp")
+    ):
         return False
     if ignore_readme and len(output_parts) == 1 and output_parts[0] == "README.md":
         return False
@@ -85,9 +85,11 @@ def _should_trigger_event(
     output_root: Path,
     cache_dir: Path,
     ignore_readme: bool = False,
-    ignore_specs: Optional[Sequence[pathspec.PathSpec]] = None,
+    scope: Optional[ScanScope] = None,
 ) -> bool:
-    if getattr(event, "is_directory", False):
+    if getattr(event, "is_directory", False) or getattr(event, "event_type", "modified") not in {
+        "modified", "created", "deleted", "moved"
+    }:
         return False
     candidate_paths = []
     src_path = getattr(event, "src_path", None)
@@ -103,7 +105,7 @@ def _should_trigger_event(
             output_root,
             cache_dir,
             ignore_readme=ignore_readme,
-            ignore_specs=ignore_specs,
+            scope=scope,
         )
         for candidate in candidate_paths
     )
@@ -206,26 +208,33 @@ def run_watch(args: argparse.Namespace) -> int:
         print(f"[ai-docs watch] regen done in {time.monotonic() - start:.1f}s")
 
     debouncer = _Debouncer(args.debounce, _do_regen)
-    ignore_specs = _load_ignore_specs(root)
+    include = set(args.include or [])
+    exclude = set(args.exclude or [])
+    scope = build_scan_scope(root, include, exclude)
 
     class _Handler(FileSystemEventHandler):
         def on_any_event(self, event):  # noqa: D401
-            nonlocal ignore_specs
-            if event.is_directory:
+            nonlocal scope
+            if event.is_directory or event.event_type not in {"modified", "created", "deleted", "moved"}:
                 return
             for candidate in (getattr(event, "src_path", None), getattr(event, "dest_path", None)):
                 if candidate:
                     candidate_path = Path(candidate).resolve()
-                    if candidate_path.parent == root and candidate_path.name in {".gitignore", ".build_ignore"}:
-                        ignore_specs = _load_ignore_specs(root)
-                        break
+                    if candidate_path.name in {".gitignore", ".build_ignore", ".ai-docs.yaml"}:
+                        try:
+                            scope = build_scan_scope(root, include, exclude)
+                        except ConfigError as exc:
+                            print(f"[ai-docs watch] configuration error: {exc}", file=sys.stderr)
+                            return
+                        debouncer.bump()
+                        return
             if not _should_trigger_event(
                 event,
                 root,
                 output_root,
                 cache_dir,
                 ignore_readme=ignore_readme,
-                ignore_specs=ignore_specs,
+                scope=scope,
             ):
                 return
             debouncer.bump()

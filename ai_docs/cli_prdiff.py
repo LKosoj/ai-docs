@@ -123,6 +123,10 @@ def run_prdiff(args: argparse.Namespace) -> int:
 
     generation_config = build_generation_config(scan_result.root)
     output_root = resolve_output(args.source, args.output, scan_result.repo_name)
+    generation_config.generated_readme_in_scope = (
+        output_root.resolve() == scan_result.root.resolve() and scan_scope.includes("README.md")
+    )
+    generation_config.generated_readme_max_size = args.max_size
     output_root.mkdir(parents=True, exist_ok=True)
     llm = create_llm(threads)
     run_generate_docs(

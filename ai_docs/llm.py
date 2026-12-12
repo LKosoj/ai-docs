@@ -44,6 +44,7 @@ class LLMClient:
         self.concurrency = max(1, int(concurrency))
         self.verify = verify
         self._cache_lock = asyncio.Lock()
+        self.request_count = 0
         self._request_sem = asyncio.Semaphore(self.concurrency)
         self._http_client = httpx.AsyncClient(verify=verify)
         client_kwargs = {"api_key": self.api_key, "timeout": 1200.0, "http_client": self._http_client}
@@ -148,6 +149,7 @@ class LLMClient:
         async with self._request_sem:
             for attempt in range(1, max_retries + 1):
                 try:
+                    self.request_count += 1
                     response = await self._client.chat.completions.create(**payload, timeout=timeout)
                     content = self._validate_content(response)
                     break

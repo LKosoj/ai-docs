@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 from .config import load_source_url as _load_source_url
 
@@ -35,5 +36,5 @@ def format_citation(rel_path: str, source_url: Optional[str], language: str = "r
     path_repr = rel_path.replace("\\", "/")
     label = "Source" if language.strip().lower().startswith("en") else "Источник"
     if source_url:
-        return f"*{label}:* [`{path_repr}`]({source_url}{path_repr})"
+        return f"*{label}:* [`{path_repr}`]({source_url}{quote(path_repr, safe='/')})"
     return f"*{label}:* `{path_repr}`"

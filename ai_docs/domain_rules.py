@@ -184,6 +184,9 @@ INFRA_DOMAINS = {
 }
 
 FIXED_INCLUDE_PATTERNS = {
+    ".env.example",
+    ".env.sample",
+    ".env.template",
     "*.tf",
     "*.tfvars",
     "Dockerfile*",

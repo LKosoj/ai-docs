@@ -221,3 +221,26 @@ class LLMClientResponseValidationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_request_count_includes_retries_but_not_cache():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    client = LLMClient(api_key="key", base_url="", model="model")
+    response = SimpleNamespace(choices=[SimpleNamespace(
+        finish_reason="stop", message=SimpleNamespace(content="answer")
+    )])
+    create = AsyncMock(side_effect=[TimeoutError("timeout"), response])
+    client._client.chat.completions.create = create
+    cache = {}
+
+    async def run():
+        with patch("ai_docs.llm.asyncio.sleep", new_callable=AsyncMock):
+            await client.chat([{"role": "user", "content": "hello"}], cache)
+            await client.chat([{"role": "user", "content": "hello"}], cache)
+        await client.aclose()
+
+    asyncio.run(run())
+    assert client.request_count == 2
+    assert create.await_count == 2

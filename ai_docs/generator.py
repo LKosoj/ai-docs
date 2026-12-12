@@ -1,4 +1,5 @@
 import asyncio
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
@@ -15,11 +16,12 @@ from .generator_cache import (
     save_cache_snapshot,
 )
 from .generator_output import build_mkdocs, write_docs, write_readme
-from .generator_sections import build_sections, generate_readme
-from .generator_shared import DOMAIN_TITLES, SECTION_TITLES
+from .generator_sections import build_hierarchical_context, build_sections, generate_readme
+from .generator_shared import DOMAIN_TITLES, SECTION_TITLES, get_cached_text
 from .generator_summarize import summarize_entries
 from .llm import LLMProtocol
 from .prompts import PromptStore
+from .scanner import _load_extension_config, _load_file_record
 
 
 MANIFEST_FILENAMES = {
@@ -63,6 +65,8 @@ def _resolve_generation_config(
     base = generation_config or GenerationConfig()
     return GenerationConfig(
         prompt_store=prompt_store or base.prompt_store,
+        generated_readme_in_scope=base.generated_readme_in_scope,
+        generated_readme_max_size=base.generated_readme_max_size,
         source_url=source_url if source_url is not None else base.source_url,
         force_sections=set(force_sections if force_sections is not None else base.force_sections),
         regen_all_threshold=regen_all_threshold
@@ -91,6 +95,23 @@ async def generate_docs_async(
     force_sections: Optional[Set[str]] = None,
     regen_all_threshold: Optional[int] = None,
 ) -> None:
+    started = time.monotonic()
+    initial_requests = getattr(llm, "request_count", None)
+
+    def report(outputs: List[Path], reused: int, added_count: int = 0, modified_count: int = 0,
+               deleted_count: int = 0, sections_count: int = 0) -> None:
+        print(f"[ai-docs] files: selected={len(files)} added={added_count} modified={modified_count} deleted={deleted_count}")
+        print(f"[ai-docs] completed in {time.monotonic() - started:.1f}s; reused summaries: {reused}; updated sections: {sections_count}")
+        if isinstance(initial_requests, int):
+            print(f"[ai-docs] LLM requests: {llm.request_count - initial_requests}")
+        for path in outputs:
+            if path.exists():
+                print(f"[ai-docs] output: {path}")
+
+    if write_readme_flag and not write_mkdocs and (output_root / "README.md").exists() and not force:
+        print("[ai-docs] skip README: already exists (use ai-docs gen --readme --force --source PATH to overwrite)")
+        return
+    changed_paths = set(changed_paths) if changed_paths is not None else None
     config = _resolve_generation_config(
         generation_config,
         prompt_store,
@@ -127,7 +148,7 @@ async def generate_docs_async(
         unchanged = {
             path: meta
             for path, meta in file_map.items()
-            if path in prev_files and path not in changed_mask and path not in deleted_mask
+            if path in prev_files and path not in added and path not in modified and path not in deleted_mask
         }
     else:
         added, modified, deleted, unchanged = added_all, modified_all, deleted_all, unchanged_all
@@ -136,12 +157,31 @@ async def generate_docs_async(
     summaries_dir, module_summaries_dir, config_summaries_dir = ensure_summary_dirs(cache_dir)
 
     def save_cb() -> None:
+        if use_cache and llm_cache is not None and cache.has_llm_cache_changed(llm_cache):
+            cache.save_llm_cache(llm_cache)
+
+    def save_success() -> Dict[str, Dict]:
         snapshot_files = (
             None
             if language_changed
             else build_masked_snapshot(file_map, prev_files, changed_paths, deleted_paths)
         )
         save_cache_snapshot(cache, file_map, index_data, llm_cache, use_cache, snapshot_files=snapshot_files)
+        return snapshot_files if snapshot_files is not None else file_map
+
+    def update_generated_readme() -> None:
+        if not config.generated_readme_in_scope:
+            return
+        record = _load_file_record((
+            str(output_root / "README.md"), "README.md", config.generated_readme_max_size,
+            _load_extension_config(output_root),
+        ))
+        if record is None:
+            file_map.pop("README.md", None)
+        else:
+            file_map.update(build_file_map([record]))
+        if changed_paths is not None:
+            changed_paths.add("README.md")
 
     to_summarize = list({**added, **modified}.items())
     if to_summarize:
@@ -160,11 +200,12 @@ async def generate_docs_async(
         prompt_store=config.prompt_store,
         language=language,
     )
-    _raise_if_summarization_failed(errors)
     if to_summarize:
         save_cb()
+    _raise_if_summarization_failed(errors)
 
     missing_entries = list(unchanged.items()) if language_changed else carry_unchanged_summaries(unchanged, prev_files)
+    reused_summaries = len(unchanged) - len(missing_entries)
     if missing_entries:
         print(f"[ai-docs] summarize: {len(missing_entries)} missing summaries")
     await summarize_entries(
@@ -181,18 +222,40 @@ async def generate_docs_async(
         prompt_store=config.prompt_store,
         language=language,
     )
-    _raise_if_summarization_failed(errors)
     if missing_entries:
         save_cb()
+    _raise_if_summarization_failed(errors)
 
     _release_non_manifest_content(file_map)
 
-    cleanup_orphan_summaries(file_map, summaries_dir, module_summaries_dir, config_summaries_dir)
-    if deleted:
-        print(f"[ai-docs] cleanup: removing {len(deleted)} deleted summaries")
-        cleanup_deleted_summaries(deleted)
-
     input_budget = max(512, llm.context_limit - llm.max_tokens - 200)
+
+    readme_only = write_readme_flag and not write_mkdocs
+    if readme_only:
+        try:
+            summaries = [get_cached_text(meta, "summary_path", "summary_text") for meta in file_map.values()]
+            context = await build_hierarchical_context(llm, llm_cache, summaries, input_budget, language, "project")
+            readme = await generate_readme(llm, llm_cache, output_root.name, context, language)
+            write_readme(output_root, readme, force)
+            update_generated_readme()
+            if not index_data.get("site_generated", cache.index_path.exists()):
+                index_data["language"] = normalized_language
+                index_data["site_generated"] = False
+                snapshot_files = save_success()
+                cleanup_orphan_summaries(snapshot_files, summaries_dir, module_summaries_dir, config_summaries_dir)
+            elif config.generated_readme_in_scope:
+                snapshot = dict(prev_files)
+                if "README.md" in file_map:
+                    snapshot["README.md"] = file_map["README.md"]
+                else:
+                    snapshot.pop("README.md", None)
+                save_cache_snapshot(cache, file_map, index_data, llm_cache, use_cache, snapshot_files=snapshot)
+        except Exception as exc:
+            raise GenerationError([f"readme: {exc}"]) from exc
+        finally:
+            save_cb()
+        report([output_root / "README.md"], reused_summaries, len(added), len(modified), len(deleted))
+        return
 
     docs_dir = output_root / ".ai-docs"
     try:
@@ -224,18 +287,25 @@ async def generate_docs_async(
         raise
     except Exception as exc:
         raise GenerationError([f"sections: {exc}"]) from exc
+    finally:
+        save_cb()
 
     write_docs(docs_dir, docs_files, file_map, language=language)
 
-    if write_readme_flag:
+    readme_written = False
+    if write_readme_flag and (force or not (output_root / "README.md").exists()):
         print("[ai-docs] write README")
         try:
             readme = await generate_readme(llm, llm_cache, output_root.name, overview_context, language)
             write_readme(output_root, readme, force)
+            update_generated_readme()
+            readme_written = True
         except GenerationError:
             raise
         except Exception as exc:
             raise GenerationError([f"readme: {exc}"]) from exc
+        finally:
+            save_cb()
 
     try:
         await asyncio.to_thread(
@@ -254,8 +324,19 @@ async def generate_docs_async(
         raise GenerationError([f"mkdocs: {exc}"]) from exc
 
     index_data["language"] = normalized_language
+    index_data["site_generated"] = True
     index_data["sections"] = {"regenerated": regenerated_sections}
-    save_cb()
+    snapshot_files = save_success()
+    cleanup_orphan_summaries(snapshot_files, summaries_dir, module_summaries_dir, config_summaries_dir)
+    if deleted:
+        print(f"[ai-docs] cleanup: removing {len(deleted)} deleted summaries")
+        cleanup_deleted_summaries(deleted)
+    outputs = [docs_dir / "index.md"]
+    if readme_written:
+        outputs.append(output_root / "README.md")
+    if write_mkdocs:
+        outputs.append(output_root / "ai_docs_site" / "index.html")
+    report(outputs, reused_summaries, len(added), len(modified), len(deleted), len(regenerated_sections))
 
 
 _generate_docs_async = generate_docs_async

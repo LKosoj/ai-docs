@@ -323,3 +323,11 @@ class SummaryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_new_summary_does_not_replace_previous_content(tmp_path):
+    path = "src/" + "a" * 190 + ".py"
+    original = write_summary(tmp_path, path, "before")
+    updated = write_summary(tmp_path, path, "after")
+    assert original.read_text() == "before"
+    assert updated.read_text() == "after"

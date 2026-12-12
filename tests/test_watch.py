@@ -220,3 +220,28 @@ class WatchEventFilterTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_watch_uses_scan_scope_for_nested_rules_and_secrets(tmp_path):
+    sub = tmp_path / 'sub'
+    sub.mkdir()
+    (sub / '.gitignore').write_text('*.py\n!keep.py\n', encoding='utf-8')
+    assert should_watch_path(sub / 'keep.py', tmp_path, tmp_path, '.ai_docs_cache')
+    assert not should_watch_path(sub / 'drop.py', tmp_path, tmp_path, '.ai_docs_cache')
+    assert not should_watch_path(sub / '.env', tmp_path, tmp_path, '.ai_docs_cache')
+
+
+def test_read_events_do_not_load_scan_rules(tmp_path):
+    event = SimpleNamespace(is_directory=False, event_type="opened", src_path=str(tmp_path / "app.py"))
+    with patch("ai_docs.cli_watch.build_scan_scope", side_effect=AssertionError("rules loaded")):
+        assert not _should_trigger_event(event, tmp_path, tmp_path, ".ai_docs_cache")
+
+
+def test_watch_uses_explicit_patterns_and_ignores_temporary_site_config(tmp_path):
+    from ai_docs.scanner import build_scan_scope
+
+    scope = build_scan_scope(tmp_path, include={"*.custom", "*.tmp"}, exclude={"skip.custom"})
+    for name, expected in (("app.custom", True), ("skip.custom", False), ("app.py", False),
+                           (".ai-docs-mkdocs-test.tmp", False)):
+        event = SimpleNamespace(is_directory=False, event_type="modified", src_path=str(tmp_path / name))
+        assert _should_trigger_event(event, tmp_path, tmp_path, ".ai_docs_cache", scope=scope) is expected

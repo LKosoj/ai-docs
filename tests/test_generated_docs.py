@@ -730,3 +730,34 @@ class GeneratedDocsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_temporary_mkdocs_config_removed_if_write_fails(tmp_path):
+    import tempfile
+    from unittest.mock import patch
+
+    from ai_docs.generator_output import build_mkdocs
+
+    config = tmp_path / "mkdocs.yml"
+    config.write_text("site_name: custom\n")
+    real_named_file = tempfile.NamedTemporaryFile
+
+    class FailingFile:
+        def __init__(self, **kwargs):
+            self.file = real_named_file(**kwargs)
+            self.name = self.file.name
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.file.close()
+
+        def write(self, text):
+            raise OSError("write failed")
+
+    with patch("ai_docs.generator_output.tempfile.NamedTemporaryFile", side_effect=FailingFile):
+        with unittest.TestCase().assertRaises(OSError):
+            build_mkdocs(tmp_path, [], [], {}, True, False)
+    assert config.read_text() == "site_name: custom\n"
+    assert not list(tmp_path.glob(".ai-docs-mkdocs-*"))

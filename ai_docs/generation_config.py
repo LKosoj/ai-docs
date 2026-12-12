@@ -10,6 +10,8 @@ class GenerationConfig:
     source_url: Optional[str] = None
     force_sections: Set[str] = field(default_factory=set)
     regen_all_threshold: int = 50
+    generated_readme_in_scope: bool = False
+    generated_readme_max_size: int = 200_000
 
 
 def parse_section_list(raw: Optional[str]) -> Set[str]:

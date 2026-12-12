@@ -63,7 +63,7 @@ def _add_prdiff_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--base", default="main", help="Base git reference to diff against (default: main)")
     parser.add_argument("--language", default="ru", help="Language for generated docs (ru|en)")
     parser.add_argument("--mkdocs", action="store_true", help="Also update MkDocs site")
-    parser.add_argument("--readme", action="store_true", help="Also update README.md")
+    parser.add_argument("--readme", action="store_true", help="Create README.md if absent; to replace it, run ai-docs gen --readme --force --source PATH")
     parser.add_argument("--no-cache", action="store_true", help="Disable LLM cache")
     parser.add_argument("--local-site", action="store_true", help="Generate MkDocs config for local run")
 
@@ -72,7 +72,7 @@ def _add_watch_args(parser: argparse.ArgumentParser) -> None:
     _add_common_scan_args(parser)
     parser.add_argument("--output", help="Output root directory")
     parser.add_argument("--mkdocs", action="store_true", help="Also update MkDocs site on change")
-    parser.add_argument("--readme", action="store_true", help="Also update README.md on change")
+    parser.add_argument("--readme", action="store_true", help="Create README.md if absent; to replace it, run ai-docs gen --readme --force --source PATH")
     parser.add_argument("--language", default="ru", help="Language for generated docs (ru|en)")
     parser.add_argument("--no-cache", action="store_true", help="Disable LLM cache")
     parser.add_argument("--local-site", action="store_true", help="Generate MkDocs config for local run")
@@ -94,6 +94,8 @@ def _normalize_argv(argv: Sequence[str]) -> List[str]:
         if len(argv) == 1:
             return ["--help"]
         return [argv[1], "--help", *argv[2:]]
+    if first in ("--help", "-h"):
+        return argv
     if first.startswith("-"):
         return ["gen", *argv]
     if first in KNOWN_COMMANDS:
@@ -132,8 +134,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 def _run_gen(args: argparse.Namespace) -> int:
     if not args.readme and not args.mkdocs and not args.regen:
         print(
-            "[ai-docs] подсказка: разделы не перегенерируются, если файл уже есть. "
-            "Используйте --regen architecture,configs,changes или --regen all."
+            "[ai-docs] To refresh existing sections, "
+            "use --regen architecture,configs,changes or --regen all."
         )
     context = prepare_run_context(args, regen_arg=args.regen, announce_config=True)
     print(f"[ai-docs] scan complete: {len(context.scan_result.files)} files")
@@ -214,6 +216,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.quiet and args.command != "lint" and rc != 0:
             _flush_captured_stdout(captured_stdout)
         return rc
+    except FileNotFoundError as exc:
+        _flush_captured_stdout(captured_stdout)
+        print(f"[ai-docs] file not found: {exc}. Check the file path and try again.", file=sys.stderr)
+        return 2
     except GenerationError as exc:
         _flush_captured_stdout(captured_stdout)
         print(f"[ai-docs] generation failed: {exc}", file=sys.stderr)

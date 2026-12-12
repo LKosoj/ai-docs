@@ -13,7 +13,7 @@ Key features:
 - Incremental generation and caching
 - Respects `.gitignore` and filters files without writing service files during scan
 - Parallel scanning and LLM summarization with a global cap on concurrent LLM requests (`--threads` / `AI_DOCS_THREADS`)
-- Change report in `docs/changes.md`
+- Change report in `.ai-docs/changes.md`
 
 ## Quick start
 
@@ -122,6 +122,10 @@ ai-docs pr-diff --source . --base main
 
 Running `ai-docs --source .` (without an explicit subcommand) is still supported for backward compatibility and is equivalent to `ai-docs gen --source .`.
 
+Use `ai-docs --help` for the command list and, for example, `ai-docs watch --help` for command options. CLI messages are in English. `--language` selects the documentation and site navigation language.
+
+After generation, the summary shows selected, added, modified and deleted files, reused summaries, updated sections, elapsed generation time and output paths. The request count includes each call to the model client and retries made by ai-docs. Cache hits are excluded. Use `--quiet` to hide the summary.
+
 ## Usage examples
 
 Local folder:
@@ -194,7 +198,7 @@ repos:
 - `.ai-docs/modules/` — detailed module docs (one page per module, Doxygen‑like descriptions of functions/classes/params)
 - `.ai-docs/configs/` — project config docs (overview + per‑config pages in a unified style)
 - `.ai-docs/_index.json` — documentation navigation index (routing rules, list of sections/modules)
-- `mkdocs.yml` — MkDocs config
+- `mkdocs.yml` — build configuration when this name is available or the file carries the ai-docs marker
 - `ai_docs_site/` — built MkDocs site
 - `.ai_docs_cache/` — cache and intermediate summary files
 
@@ -211,6 +215,7 @@ The `.ai-docs/_index.json` file is built automatically and contains:
 ## .ai-docs.yaml (extensions)
 If the project contains `.ai-docs.yaml`, it defines a priority list of extensions to scan.
 If the file is missing, built-in rules from `ai_docs/domain_rules.py` are used; scanning does not create `.ai-docs.yaml` automatically.
+The `code_extensions`, `doc_extensions` and `config_extensions` lists control both file selection and classification. For example, include `.vue` in the code list to generate Vue module pages. Each supplied list replaces its category defaults.
 
 Format (map and list are supported for extensions):
 ```yaml
@@ -278,13 +283,13 @@ python -m pytest
 - `--cache-dir` — cache directory (default `.ai_docs_cache`)
 - `--quiet` / `--verbose` — `--quiet` suppresses stdout progress; `--verbose` enables detailed logging diagnostics
 - `--no-cache` — disable LLM cache
-- `--local-site` — add `site_url` and `use_directory_urls` to `mkdocs.yml`
+- `--local-site` — build a site with offline search for opening directly from disk
 - `--force` — overwrite `README.md` if it already exists
 - `--regen` — comma-separated list of sections to force regeneration (e.g. `architecture,configs,changes`, or `all`)
 
 Default behavior: if neither `--readme` nor `--mkdocs` is specified, both are generated.
-Docs sections in `.ai-docs/*.md` (including `overview.md`) are not regenerated if the file already exists, unless listed in `--regen`.
-If the module count is below `AI_DOCS_REGEN_ALL_THRESHOLD` (default 50), all sections are regenerated automatically (including `overview.md`).
+To refresh specific existing sections, use `--regen`, for example `--regen index,architecture`.
+With at least one module and fewer than `AI_DOCS_REGEN_ALL_THRESHOLD` modules (default 50), adding, changing or deleting files automatically refreshes all sections. An unchanged run reuses existing sections and restores missing pages. Language changes and explicit `--regen` requests still trigger updates.
 When running without parameters for sections, a hint is printed with a `--regen` example.
 If there are more than 100 modules, `modules/index.md` is paginated into pages of 100 items with ←/→ navigation.
 If there are more than 100 configs, `configs/index.md` is paginated into pages of 100 items with ←/→ navigation.
@@ -292,6 +297,12 @@ If there are more than 100 configs, `configs/index.md` is paginated into pages o
 Configuration errors, corrupt cache files, and LLM summarization failures make the command exit with a non-zero code. When summarization fails, final artifacts are not overwritten as a successful result.
 
 `pr-diff` performs a full scan of the current tree, but re-summarizes only files from `git diff --name-status <base>...HEAD`; unchanged files are not treated as deleted because of a partial diff. By default (when neither `--readme` nor `--mkdocs` is specified), `pr-diff` updates both artifacts — matching `gen` and `watch`.
+
+Running `pr-diff` again preserves pages for already processed files. `watch` reacts to creation, modification, moves and deletion. Reading files during scanning does not start a build.
+
+Using `--readme` alone leaves `.ai-docs/` and the site untouched. Generation of an existing README is skipped. To replace it, run `ai-docs gen --source . --readme --force`. The `watch` and `pr-diff` commands can only create a missing README.
+
+`lint` compares sources against the last successful generation. Model responses are saved separately. A failed first run does not create a successful baseline. A failed repeat run keeps the prior baseline. Once a site exists, a README-only update leaves changes to other source files pending.
 
 ## Python API
 
@@ -342,13 +353,19 @@ The run prints an informational line of the form:
 where `concurrency` is the actual global limit being enforced.
 
 ## MkDocs
-Build runs automatically at the end of generation:
+The site uses Material with navigation grouped into Overview, Development, Source Code and Reference. The homepage prompt starts with project purpose and quick start instructions. Module, configuration and source links support special characters in file names.
+
+Run `ai-docs gen --source . --mkdocs --local-site` and open `ai_docs_site/index.html` to use search and diagrams directly from disk without a network connection.
+
+If `mkdocs.yml` lacks the initial line `# Generated by ai-docs; safe to overwrite.`, ai-docs preserves it and builds with a temporary configuration in the same directory. Remove the marker before editing a generated configuration to keep your changes. To rebuild with a marked ai-docs configuration, run
 ```
 mkdocs build -f mkdocs.yml
 ```
 
 ## Exclusions
-The scanner respects `.gitignore`, `.build_ignore`, and default exclusions:
+Nested `.gitignore` rules apply relative to their directories. The root `.build_ignore` also applies. The scanner excludes `.env`, `.env.*` and `*.env` files. Templates such as `.env.example`, `.env.sample` and `.env.template` can be documented. Review their contents before generation because the filter checks file names.
+
+Default exclusions include
 `.venv`, `node_modules`, `ai_docs_site`, `.ai-docs`, `.ai_docs_cache`, `dist`, `build`, etc.
 GitHub Actions workflow files in `.github/workflows/*.yml` and `.github/workflows/*.yaml` are included in the scan and classified as CI.
 

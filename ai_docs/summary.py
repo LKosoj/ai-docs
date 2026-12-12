@@ -428,7 +428,7 @@ async def summarize_file(
 def write_summary(summary_dir: Path, rel_path: str, summary: str) -> Path:
     ensure_dir(summary_dir)
     safe_name = "".join(c if c.isalnum() else "_" for c in rel_path).strip("_")
-    suffix = sha256_text(rel_path)[:12]
+    suffix = sha256_text(f"{rel_path}\0{summary}")[:12]
     out_path = summary_dir / f"{safe_name}_{suffix}.md"
     out_path.write_text(summary, encoding="utf-8")
     return out_path

@@ -293,3 +293,50 @@ class ScannerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_nested_gitignore_secrets_and_configured_extensions(tmp_path):
+    (tmp_path / '.gitignore').write_text('*.py\n', encoding='utf-8')
+    sub = tmp_path / 'sub'
+    sub.mkdir()
+    (sub / '.gitignore').write_text('!keep.py\nlocal.foo\n', encoding='utf-8')
+    (tmp_path / '.ai-docs.yaml').write_text(
+        'code_extensions: [foo, py]\ndoc_extensions: [bar]\nconfig_extensions: [baz, env]\n', encoding='utf-8'
+    )
+    for name in ['keep.py', 'drop.py', 'local.foo', 'code.foo', 'doc.bar', 'config.baz',
+                 '.env', 'secret.env', '.env.local', '.env.example']:
+        (sub / name).write_text('content', encoding='utf-8')
+    result = scanner_module.scan_source(str(tmp_path), workers=1)
+    files = {f['path']: f['type'] for f in result.files}
+    assert files['sub/keep.py'] == 'code'
+    assert files['sub/code.foo'] == 'code'
+    assert files['sub/doc.bar'] == 'docs'
+    assert files['sub/config.baz'] == 'config'
+    assert 'sub/.env.example' in files
+    assert not {'sub/drop.py', 'sub/local.foo', 'sub/.env', 'sub/secret.env', 'sub/.env.local'} & files.keys()
+    scope = scanner_module.build_scan_scope(tmp_path)
+    assert scope.includes('sub/keep.py')
+    assert not scope.includes('sub/drop.py')
+    assert not scope.includes('sub/.env.local')
+
+
+def test_ignored_parent_blocks_child_negation_but_glob_contents_allow_it(tmp_path):
+    root = tmp_path
+    (root / 'logs').mkdir()
+    (root / 'logs' / 'keep.py').write_text('pass')
+    (root / 'logs' / '.gitignore').write_text('!keep.py\n')
+    (root / '.gitignore').write_text('logs/\n!logs/keep.py\n')
+    assert 'logs/keep.py' not in {item['path'] for item in scan_source(str(root)).files}
+    (root / '.gitignore').write_text('logs/**\n!logs/keep.py\n')
+    assert 'logs/keep.py' in {item['path'] for item in scan_source(str(root)).files}
+
+
+def test_custom_extensions_keep_types_in_infra_directories(tmp_path):
+    (tmp_path / '.ai-docs.yaml').write_text('config_extensions: [baz]\ndoc_extensions: [bar]\n')
+    folder = tmp_path / 'terraform'
+    folder.mkdir()
+    (folder / 'settings.baz').write_text('settings')
+    (folder / 'readme.bar').write_text('docs')
+    records = {item['path']: item['type'] for item in scan_source(str(tmp_path)).files}
+    assert records['terraform/settings.baz'] == 'config'
+    assert records['terraform/readme.bar'] == 'docs'

@@ -232,3 +232,11 @@ class CacheManagerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_type_change_is_modified(tmp_path):
+    cache = CacheManager(tmp_path)
+    cache.save_index({"files": {"file.txt": {"hash": "same", "type": "doc"}}})
+    _, modified, _, unchanged = cache.diff_files({"file.txt": {"hash": "same", "type": "code"}})
+    assert "file.txt" in modified
+    assert not unchanged

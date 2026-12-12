@@ -50,7 +50,7 @@ def _has_ci_path(parts: Tuple[str, ...]) -> bool:
     )
 
 
-def classify_type(path: Path) -> str:
+def classify_type(path: Path, extension_config=None) -> str:
     name = path.name
     suffix = path.suffix.lower()
     parts = _path_segments(path)
@@ -60,11 +60,12 @@ def classify_type(path: Path) -> str:
         return "ci"
     if suffix in TERRAFORM_EXTENSIONS:
         return "infra"
-    if suffix in CODE_EXTENSIONS:
+    config = extension_config or {}
+    if suffix in config.get("code_extensions", CODE_EXTENSIONS):
         return "code"
-    if suffix in DOC_EXTENSIONS:
+    if suffix in config.get("doc_extensions", DOC_EXTENSIONS):
         return "docs"
-    if suffix in CONFIG_EXTENSIONS:
+    if suffix in config.get("config_extensions", CONFIG_EXTENSIONS):
         return "config"
     if suffix in DATA_EXTENSIONS:
         return "data"

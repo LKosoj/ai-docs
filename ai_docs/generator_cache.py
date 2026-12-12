@@ -63,12 +63,14 @@ def save_cache_snapshot(
         },
         "sections": index_data.get("sections", {}),
     }
+    if "site_generated" in index_data:
+        snapshot["site_generated"] = index_data["site_generated"]
     if "language" in index_data:
         snapshot["language"] = index_data["language"]
-    cache.save_index(snapshot)
     if use_cache and llm_cache is not None:
         if force_llm_cache or cache.has_llm_cache_changed(llm_cache):
             cache.save_llm_cache(llm_cache)
+    cache.save_index(snapshot)
 
 
 def build_masked_snapshot(
