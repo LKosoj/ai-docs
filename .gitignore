@@ -21,3 +21,6 @@ build/
 *.egg-info/
 /.vscode
 .cli-proxy/runtime/
+.specstory/
+reference/
+ref/
